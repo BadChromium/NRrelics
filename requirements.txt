@@ -1,7 +1,7 @@
 # OCR 和图像处理
 rapidocr==3.9.2
 onnxruntime>=1.16.0
-opencv-python-headless>=4.8,<5  # 只用图像处理，不用 OpenCV 的窗口界面
+opencv-python==4.14.0.94  # 与 RapidOCR 共用同一个 cv2，避免同时安装 headless 版
 Pillow>=6.2.0
 cryptography>=41.0.0
 

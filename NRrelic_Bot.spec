@@ -10,6 +10,8 @@ _static_data = [
     ('data/deepnight_pos.txt', 'data'),
     ('data/deepnight_neg.txt', 'data'),
     ('data/affix_catalog.json', 'data'),
+    ('data/affix_parameters/AttachEffectParam.csv', 'data/affix_parameters'),
+    ('data/affix_parameters/LICENSE', 'data/affix_parameters'),
     ('data/icon_sale_currency.png', 'data'),
     ('data/icon_cup.png', 'data'),
     ('data/icon_bookmark.png', 'data'),
@@ -57,7 +59,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='NRrelic_Bot',
+    name='RelicLoom',
     console=False,
 )
 coll = COLLECT(
@@ -65,5 +67,5 @@ coll = COLLECT(
     a.binaries,
     a.zipfiles,
     a.datas,
-    name='NRrelics',
+    name='RelicLoom',
 )

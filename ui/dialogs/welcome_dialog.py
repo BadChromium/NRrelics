@@ -39,11 +39,11 @@ class WelcomeDialog(QDialog):
             ),
             (
                 "2. 分辨率要求",
-                "商店筛选和仓库清理仅支持游戏实际画面为 16:9；建议使用 1920x1080 或 1280x720 窗口化。"
+                "游戏画面须为 16:9。仓库支持 1280×720 及以上，包括 3840×2160 无边框。可用副屏，请保持游戏在前台且无遮挡。"
             ),
             (
-                "3. 多显示器",
-                "游戏可以放在副屏；启动前请确保游戏窗口可见，且实际画面保持 16:9。"
+                "3. 前台操作（简体中文、默认按键）",
+                "仅限脱机使用，请先备份存档。F10 会连接或启动游戏，直接执行当前页的清理或购买。F11 可停止，不能撤销已完成的交易。"
             ),
         ]
 
@@ -62,6 +62,12 @@ class WelcomeDialog(QDialog):
             b.setFont(QFont("Segoe UI", 9))
             b.setWordWrap(True)
             b.setStyleSheet("color: palette(text);")
+            # 对话框固定宽度，不能让卡片把中文换行提示压成一行。
+            b.ensurePolished()
+            available = self.width()
+            for margins in (layout.contentsMargins(), card_layout.contentsMargins()):
+                available -= margins.left() + margins.right()
+            b.setMinimumHeight(b.heightForWidth(available))
             card_layout.addWidget(b)
 
             layout.addWidget(card)

@@ -1,4 +1,4 @@
-"""The same tier-first editor for general and dedicated relic presets."""
+"""筛选库直接勾选词条；配装库保留分级与官方遗物评分。"""
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                                QListWidget, QListWidgetItem, QPushButton, QAbstractItemView)
@@ -16,7 +16,7 @@ TIER_ORDER = POSITIVE_TIERS + NEGATIVE_TIERS
 
 
 class PresetEditDialog(QDialog):
-    """Selecting a tier first makes every checkbox's meaning unambiguous."""
+    """共享编辑控件，筛选与配装各自独立保存。"""
 
     preset_saved = Signal(str, str, list)  # Legacy global-blacklist editor.
     graded_saved = Signal(str, str, list, dict, dict, list, dict)
@@ -24,9 +24,13 @@ class PresetEditDialog(QDialog):
     def __init__(self, vocabulary, preset_data=None, is_general=False, parent=None,
                  mode="normal", exception_vocabulary=None, inherited_vocabulary=None,
                  inherited_tiers=None, inherited_negative_tiers=None,
-                 default_negative_tiers=None, new_character=None, suggested_name=''):
+                 default_negative_tiers=None, new_character=None, suggested_name='',
+                 loadout_only=False):
         super().__init__(parent)
         self.preset_data = preset_data or {}
+        self.loadout_only = loadout_only
+        manager = getattr(parent, 'preset_manager', None)
+        self.screening_only = not loadout_only and getattr(manager, 'screening_only', False) is True
         self.new_character = new_character
         self.suggested_name = suggested_name
         self.is_general = is_general
@@ -57,6 +61,9 @@ class PresetEditDialog(QDialog):
         self.excluded = set(self.preset_data.get("excluded_affixes", []))
         self.official_scores = dict(self.preset_data.get('official_scores', {}))
         self.blacklist_selected = set(self.preset_data.get("affixes", [])) if self.is_blacklist else set()
+        self.required_groups = self.preset_data.get('required_affix_groups',
+            [[name] for name in self.preset_data.get('required_affixes', [])])
+        self.exceptions = self.preset_data.get('blacklist_exceptions', [])
         self.current_tier = "core"
         self._loading = False
 
@@ -88,12 +95,19 @@ class PresetEditDialog(QDialog):
             self.name_input.setPlaceholderText("输入预设名称")
             self.name_input.setText(self.preset_data.get("name", self.suggested_name))
             name_row.addWidget(self.name_input)
+            if not self.is_blacklist and not self.loadout_only:
+                button = PushButton("必须组与例外…")
+                button.setToolTip("商店和仓库自动筛选时生效，不受配装等级影响")
+                button.clicked.connect(self._edit_rules)
+                name_row.addWidget(button)
             layout.addLayout(name_row)
         else:
             layout.addWidget(QLabel("深夜黑名单" if self.is_blacklist else "通用预设"))
 
-        if not self.is_blacklist:
-            layout.addWidget(QLabel("先选择词条等级，再在下方勾选词条"))
+        if self.screening_only and not self.is_blacklist:
+            layout.addWidget(QLabel("直接勾选有效词条。专用预设可引用通用词条，必须组内任选其一、组间全部满足。"))
+        elif not self.is_blacklist:
+            layout.addWidget(QLabel("先选配装等级，再勾选词条。此分级不改变自动筛选的判定。"))
             self.tier_buttons = {}
             positive_row = QHBoxLayout()
             for tier in POSITIVE_TIERS:
@@ -107,7 +121,7 @@ class PresetEditDialog(QDialog):
             positive_row.addStretch()
             layout.addLayout(positive_row)
             if not self.is_blacklist:
-                layout.addWidget(QLabel("可将正面词条设为扣分等级；深夜原生负面词条优先显示"))
+                layout.addWidget(QLabel("配装可将正面词条设为扣分等级；深夜原生负面词条优先显示"))
                 negative_row = QHBoxLayout()
                 for tier in NEGATIVE_TIERS:
                     button = QPushButton(TIER_NAMES[tier])
@@ -146,7 +160,7 @@ class PresetEditDialog(QDialog):
         layout.addWidget(self.vocab_list, 1)
         layout.addWidget(QLabel('右键词条所在行可勾选或取消勾选。'))
 
-        if self.mode == 'normal' and not self.is_blacklist:
+        if self.mode == 'normal' and not self.is_blacklist and not self.screening_only:
             official_row = QHBoxLayout()
             official_button = PushButton('官方遗物分数…')
             official_button.clicked.connect(self._edit_official_scores)
@@ -198,6 +212,9 @@ class PresetEditDialog(QDialog):
         if self.is_blacklist:
             names = self.positive_vocabulary
             label = "黑名单词条"
+        elif self.screening_only:
+            names = self.positive_vocabulary
+            label = "有效词条"
         elif self.current_tier in NEGATIVE_TIERS:
             names = list(dict.fromkeys(self.negative_vocabulary + self.positive_vocabulary))
             label = f"{TIER_NAMES[self.current_tier]}：选择扣分词条"
@@ -210,6 +227,10 @@ class PresetEditDialog(QDialog):
             if self.is_blacklist:
                 selected = name in self.blacklist_selected
                 suffix = ""
+            elif self.screening_only:
+                selected = self._positive_tier(name) is not None
+                suffix = ("  · 已排除通用" if name in self.excluded else
+                          "  · 通用继承" if name in self.inherited_positive and name not in self.local_positive else "")
             elif name in self.negative_vocabulary:
                 current = self._negative_tier(name)
                 explicit = name in self.local_negative or name in self.inherited_negative
@@ -236,7 +257,7 @@ class PresetEditDialog(QDialog):
         checked = item.checkState() == Qt.Checked
         if self.is_blacklist:
             (self.blacklist_selected.add if checked else self.blacklist_selected.discard)(name)
-        elif name in self.negative_vocabulary:
+        elif not self.screening_only and name in self.negative_vocabulary:
             if checked:
                 self.local_negative[name] = self.current_tier
             elif self._negative_tier(name) == self.current_tier:
@@ -248,7 +269,7 @@ class PresetEditDialog(QDialog):
             if checked:
                 self.local_positive[name] = self.current_tier
                 self.excluded.discard(name)
-            elif self._positive_tier(name) == self.current_tier:
+            elif self.screening_only or self._positive_tier(name) == self.current_tier:
                 self.local_positive.pop(name, None)
                 if name in self.inherited_positive:
                     self.excluded.add(name)
@@ -264,7 +285,7 @@ class PresetEditDialog(QDialog):
                 continue
             if self.is_blacklist:
                 (self.blacklist_selected.add if desired else self.blacklist_selected.discard)(name)
-            elif name in self.negative_vocabulary:
+            elif not self.screening_only and name in self.negative_vocabulary:
                 if desired:
                     self.local_negative[name] = self.current_tier
                 elif name in self.inherited_negative:
@@ -287,6 +308,9 @@ class PresetEditDialog(QDialog):
         self._batch("clear")
 
     def _selected_rows(self):
+        if self.screening_only:
+            return [("filter", name, "本预设" if name in self.local_positive else "通用继承")
+                    for name in sorted((set(self.inherited_positive) | set(self.local_positive)) - self.excluded)]
         rows = []
         for name in set(self.inherited_positive) | set(self.local_positive):
             tier = self._positive_tier(name)
@@ -310,7 +334,8 @@ class PresetEditDialog(QDialog):
         dialog.setWindowTitle("已选择词条")
         dialog.resize(720, 520)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel("按重要性从高到低排列；专属预设显示继承与覆盖后的结果"))
+        layout.addWidget(QLabel("显示当前勾选的词条及来源" if self.screening_only else
+                                "按重要性从高到低排列；专属预设显示继承与覆盖后的结果"))
         selected_list = QListWidget()
         layout.addWidget(selected_list)
 
@@ -321,7 +346,8 @@ class PresetEditDialog(QDialog):
             else:
                 rows = self._selected_rows()
             for tier, name, source in rows:
-                label = "黑名单" if tier == "blacklist" else TIER_NAMES.get(tier, "已排除")
+                label = ("黑名单" if tier == "blacklist" else "有效" if tier == "filter"
+                         else TIER_NAMES.get(tier, "已排除"))
                 item = QListWidgetItem(f"【{label}】{name}" + (f"  · {source}" if source else ""))
                 item.setData(Qt.UserRole, (tier, name))
                 selected_list.addItem(item)
@@ -362,9 +388,24 @@ class PresetEditDialog(QDialog):
 
     def get_selected_affixes(self):
         return sorted(self.blacklist_selected) if self.is_blacklist else sorted(
-            name for name in self.local_positive if name not in self.inherited_positive)
+            name for name in self.local_positive
+            if name not in self.inherited_positive or name in self.preset_data.get('affixes', []))
+
+    def _edit_rules(self):
+        from ui.dialogs.preset_rules_dialog import PresetRulesDialog
+        inherited = [name for name in self.inherited_positive if name not in self.excluded]
+        dialog = PresetRulesDialog(self.get_selected_affixes(), inherited,
+                                   self.required_groups, self.negative_vocabulary, self.exceptions, self)
+        if dialog.exec() == QDialog.Accepted:
+            self.required_groups, self.exceptions = dialog.rules()
+
+    def rule_options(self):
+        return dict(required_affix_groups=self.required_groups, blacklist_exceptions=self.exceptions)
 
     def get_affix_tiers(self):
+        if self.screening_only:
+            return {a: t for a, t in self.preset_data.get('affix_tiers', {}).items()
+                    if a in self.local_positive}
         return self.local_positive.copy()
 
     def _update_official_count(self):
@@ -381,6 +422,11 @@ class PresetEditDialog(QDialog):
         if not name:
             MessageBox("错误", "请输入预设名称", self).exec()
             return
+        if not self.is_general and not self.is_blacklist and not self.loadout_only:
+            available = (set(self.get_selected_affixes()) | set(self.inherited_positive)) - self.excluded
+            if any(not group or not set(group) <= available for group in self.required_groups):
+                MessageBox("无法保存", "必须组包含未选择的词条。请先在「必须组与例外」中修正或删除该组。", self).exec()
+                return
         if self.new_character:
             name = f'{self.new_character}｜{name.split("｜", 1)[-1].strip()}'
         identifier = self.preset_data.get("id", "")

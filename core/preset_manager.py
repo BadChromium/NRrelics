@@ -6,12 +6,17 @@
 import json
 import os
 import uuid
+from copy import copy
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional
+from core.utils.storage import write_atomic
 from core.utils import get_resource_path, get_user_data_path, log_debug
 from core.relic_scoring import POSITIVE_TIERS, NEGATIVE_TIERS
 
 
+
+_MAX_PRESET_BYTES = 10 * 1024 * 1024
 
 # 预设类型常量
 PRESET_TYPE_NORMAL_WHITELIST = "normal_whitelist"
@@ -19,13 +24,143 @@ PRESET_TYPE_DEEPNIGHT_WHITELIST = "deepnight_whitelist"
 PRESET_TYPE_DEEPNIGHT_BLACKLIST = "deepnight_blacklist"
 
 
+def _commit(manager, **changes):
+    """仅替换已复制的字段；写文件期间所有读者仍看到原来的规则。"""
+    staged = copy(manager)
+    for key, value in changes.items():
+        setattr(staged, key, value)
+    try:
+        staged.save_presets()
+    except (TypeError, ValueError) as exc:
+        raise OSError(f"预设写入失败：{exc}") from exc
+    for key, value in changes.items():
+        setattr(manager, key, value)
+
+
+def commit_dedicated(manager, mode, presets):
+    if mode not in ("normal", "deepnight"):
+        raise ValueError("未知遗物模式")
+    field = 'normal_dedicated' if mode == 'normal' else 'deepnight_whitelist_dedicated'
+    _commit(manager, **{field: presets})
+
+
+def set_all_active(manager, mode, active):
+    presets = manager.get_dedicated_presets(mode)
+    if not any(p.get('is_active', True) != active for p in presets.values()):
+        return False
+    updated = {key: dict(p, is_active=active) for key, p in presets.items()}
+    commit_dedicated(manager, mode, updated)
+    # 已展开的卡片仍持有原记录引用，提交后再同步。
+    for preset in presets.values():
+        preset['is_active'] = active
+    return True
+
+
 class PresetManager:
     """预设管理器"""
 
-    def __init__(self, data_dir: str = "data"):
+    @classmethod
+    def _screening_default(cls, path):
+        """可选的本地筛选初始副本；绝不把配装库作为其缺失时的替代品。"""
+        path = Path(path)
+        directory = path.parent / 'screening_defaults'
+        if not directory.exists() or path.name not in ('presets_shop.json', 'presets_repo.json'):
+            return None
+        source = directory / path.name
+        if not source.is_file():
+            raise ValueError(f"缺少筛选初始预设：{source.name}")
+        data = cls._read_document(source)
+        scope = path.stem.removeprefix('presets_')
+        if data.get('_preset_scope') not in (None, scope) or not cls._is_screening(data):
+            raise ValueError(f"筛选初始预设用途不符：{source.name}")
+        return data
+
+    @classmethod
+    def for_pages(cls, data_dir="data", *, separate=False):
+        """已有独立文件时优先使用；未拆分的上游安装保留共享及增量刷新。"""
+        paths = {scope: Path(get_user_data_path(os.path.join(data_dir, f"presets_{scope}.json")))
+                 for scope in ("shop", "repo")}
+        missing = [scope for scope, path in paths.items() if not path.exists()]
+        directory = paths["shop"].parent
+        pinned = (directory / 'screening_defaults').exists()
+        if len(missing) == 2 and not separate and not pinned:
+            shared = cls(data_dir)
+            return shared, shared
+        if not missing:
+            return cls(data_dir, scope="shop"), cls(data_dir, scope="repo")
+
+        # 两份都能写入并读回后才发布。失败仅回收本次创建且仍指向暂存文件的路径。
+        legacy = directory / "presets.json"
+        seed = cls._read_document(legacy) if not pinned and legacy.exists() else None
+        if seed is not None and seed.get('_preset_scope') is not None:
+            raise ValueError("共享预设的用途标记不正确")
+        with tempfile.TemporaryDirectory(dir=directory, prefix=".split-") as staging:
+            staged = {}
+            for scope in missing:
+                path = Path(staging) / paths[scope].name
+                initial = cls._screening_default(paths[scope]) if pinned else seed
+                if initial is not None:
+                    cls._write_document(str(path), initial, overwrite=False)
+                cls(staging, scope=scope)
+                staged[scope] = path
+            created = []
+            try:
+                for scope, source in staged.items():
+                    target = paths[scope]
+                    try:
+                        os.link(source, target)
+                    except FileExistsError:
+                        continue  # 并发创建的文件由原作者拥有，不覆盖。
+                    created.append((source, target))
+                return cls(data_dir, scope="shop"), cls(data_dir, scope="repo")
+            except Exception:
+                for source, target in created:
+                    if target.exists() and not target.is_symlink() and target.samefile(source):
+                        target.unlink()
+                raise
+
+    @classmethod
+    def for_loadout(cls, shop, repo):
+        """旧筛选库没有配装分级。单独保存配装库，不向筛选规则混入流派。"""
+        target = Path(repo.presets_file).with_name('presets_loadout.json')
+        if not (shop.screening_only or repo.screening_only or target.exists()):
+            return repo  # 未启用独立配装库的原版 3.1.2 继续使用原有分级预设。
+        if not target.exists():
+            if not repo.screening_only:
+                # 仅商店切回旧规则时，配装原本读取的是仓库侧，优先保留其自定义分级。
+                seed = cls._read_document(repo.presets_file)
+                if cls._is_screening(seed) or seed.get('_preset_scope') not in (None, repo.scope):
+                    raise ValueError('仓库预设已更改，请重新加载后再拆分配装库')
+            else:
+                shared = target.with_name('presets.json')
+                seed = cls._read_document(shared) if shared.exists() else None
+                if not seed or cls._is_screening(seed) or seed.get('_preset_scope'):
+                    seed = cls._read_document(get_resource_path('data/default_presets.json'))
+            seed.pop('scoring', None)  # 评分权重仍由当前设置管理。
+            seed.update(_preset_scope='loadout', default_catalog_version=3)
+            cls._write_document(target, seed, overwrite=False)
+        return cls(repo.data_dir, scope='loadout')
+
+    @staticmethod
+    def _is_screening(data):
+        return data.get('version') == '1.0' or data.get('_screening_only') is True
+
+    def __init__(self, data_dir: str = "data", scope: Optional[str] = None):
+        if scope not in (None, "shop", "repo", "loadout"):
+            raise ValueError("预设用途必须是商店筛选、仓库清理或配装优化")
+        self.screening_only = False
+        self.scope = scope
         self.data_dir = data_dir
-        # presets.json 是用户数据，需读写
-        self.presets_file = get_user_data_path(os.path.join(data_dir, "presets.json"))
+        filename = f"presets_{scope}.json" if scope else "presets.json"
+        self.presets_file = get_user_data_path(os.path.join(data_dir, filename))
+        if scope in ("shop", "repo") and not os.path.exists(self.presets_file):
+            legacy = os.path.join(os.path.dirname(self.presets_file), "presets.json")
+            data = self._screening_default(self.presets_file)
+            if data is None and os.path.exists(legacy):
+                data = self._read_document(legacy)
+            if data is not None:
+                # 原文件不变；并发启动时也不能覆盖已创建的独立预设。
+                self._write_document(self.presets_file, data, overwrite=False)
 
         # 预设存储结构
         self.normal_general = None
@@ -39,33 +174,42 @@ class PresetManager:
         self._vocab_cache = {}
 
         # 加载预设
+        self._loaded = False
         self.load_presets()
 
     def load_presets(self):
-        """从文件加载预设"""
+        """完整验证后再更新内存。既有个人规则不隐式混入新启用的内置方案。"""
         if not os.path.exists(self.presets_file):
-            # 初始化默认预设
+            if self._loaded:
+                raise ValueError("预设文件已丢失，未重置已有规则")
             self._initialize_default_presets()
             self.save_presets()
+            self._loaded = True
             return
+        data = self._read_document(self.presets_file)
+        if self.scope == 'loadout' and self._is_screening(data):
+            raise ValueError('配装库不能使用旧筛选预设')
+        if data.get('_preset_scope') not in (None, self.scope):
+            raise ValueError("预设用途与当前文件不符，请通过设置页导入")
+        if (self.scope is None and not self._is_screening(data)
+                and data['version'] == '2.0' and data.get('default_catalog_version', 0) < 3):
+            staged = copy(self)
+            staged._apply_document(data)
+            staged._merge_bundled_defaults()
+            staged.save_presets()
+            self.__dict__.update(vars(staged))
+        else:
+            self._apply_document(data)
 
-        try:
-            with open(self.presets_file, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-
-            self.normal_general = data.get("normal_general")
-            self.deepnight_general = data.get("deepnight_general")
-            self.normal_dedicated = data.get("normal_dedicated", {})
-            self.deepnight_whitelist_dedicated = data.get("deepnight_whitelist_dedicated", {})
-            self.deepnight_blacklist = data.get("deepnight_blacklist")
-            self.default_catalog_version = int(data.get("default_catalog_version", 0))
-            if self.default_catalog_version < 3:
-                self._merge_bundled_defaults()
-                self.save_presets()
-
-        except Exception as e:
-            log_debug(f"[错误] 加载预设失败: {e}")
-            self._initialize_default_presets()
+    def _apply_document(self, data):
+        self.screening_only = self._is_screening(data)
+        self.normal_general = data['normal_general']
+        self.deepnight_general = data['deepnight_general']
+        self.normal_dedicated = data['normal_dedicated']
+        self.deepnight_whitelist_dedicated = data['deepnight_whitelist_dedicated']
+        self.deepnight_blacklist = data['deepnight_blacklist']
+        self.default_catalog_version = data.get('default_catalog_version', 0 if data['version'] == '2.0' else 3)
+        self._loaded = True
 
     def save_presets(self):
         """保存预设到文件"""
@@ -78,14 +222,128 @@ class PresetManager:
             "deepnight_whitelist_dedicated": self.deepnight_whitelist_dedicated,
             "deepnight_blacklist": self.deepnight_blacklist
         }
+        if self.scope:
+            data['_preset_scope'] = self.scope
+        if self.screening_only:
+            data['_screening_only'] = True
+        self._write_document(self.presets_file, data)
 
-        os.makedirs(self.data_dir, exist_ok=True)
+    @staticmethod
+    def _write_document(path, data, *, overwrite=True):
+        if not isinstance(data, bytes):
+            data = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False).encode('utf-8')
+        if len(data) > _MAX_PRESET_BYTES:
+            raise ValueError("预设文件超过安全大小上限")
+        write_atomic(path, data, overwrite=overwrite)
 
+    @staticmethod
+    def _read_document(path):
+        with open(path, 'rb') as handle:
+            raw = handle.read(_MAX_PRESET_BYTES + 1)
+        if len(raw) > _MAX_PRESET_BYTES:
+            raise ValueError("预设文件超过安全大小上限")
         try:
-            with open(self.presets_file, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            log_debug(f"[错误] 保存预设失败: {e}")
+            data = json.loads(raw.decode('utf-8-sig'))
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"预设文件格式错误：{exc}") from exc
+        fields = ('version', 'normal_general', 'deepnight_general', 'normal_dedicated',
+                  'deepnight_whitelist_dedicated', 'deepnight_blacklist')
+        if not isinstance(data, dict) or any(field not in data for field in fields):
+            raise ValueError("预设配置缺少必要字段")
+        for key in ('normal_dedicated', 'deepnight_whitelist_dedicated'):
+            if not isinstance(data[key], dict):
+                raise ValueError("专用预设必须是对象")
+            if any(not isinstance(record, dict) for record in data[key].values()):
+                raise ValueError("专用预设条目必须是对象")
+        records = [data[key] for key in ('normal_general', 'deepnight_general', 'deepnight_blacklist')]
+        records.extend(data['normal_dedicated'].values())
+        records.extend(data['deepnight_whitelist_dedicated'].values())
+        for record in records:
+            if record is None:
+                continue
+            if not isinstance(record, dict):
+                raise ValueError("预设条目必须是对象")
+            if 'affixes' not in record:
+                raise ValueError("预设条目缺少词条列表")
+            for key in ('affixes', 'required_affixes', 'blacklist_exceptions', 'excluded_affixes'):
+                if key in record and (not isinstance(record[key], list) or
+                                      not all(isinstance(item, str) for item in record[key])):
+                    raise ValueError(f"预设 {key} 必须是词条列表")
+            for key in ('affix_tiers', 'negative_tiers'):
+                if key in record:
+                    PresetManager._checked_negative_tiers(record[key])
+            if 'official_scores' in record:
+                PresetManager._checked_official_scores(record['official_scores'])
+            if 'required_affix_groups' in record:
+                PresetManager._validate_required_groups(record['required_affix_groups'])
+            if 'is_active' in record and type(record['is_active']) is not bool:
+                raise ValueError("预设启用状态必须是布尔值")
+        if type(data.get('default_catalog_version', 0)) is not int:
+            raise ValueError("预设目录版本无效")
+        if 'scoring' in data and not isinstance(data['scoring'], dict):
+            raise ValueError("评分配置无效")
+        if data.get('_preset_scope') not in (None, 'shop', 'repo', 'loadout'):
+            raise ValueError("预设用途标记无效")
+        return data
+
+    def export_presets(self, path: str, *, scoring=None):
+        """仅导出当前用途；禁止把另一侧或旧共享预设当导出目标覆盖。"""
+        directory = os.path.dirname(self.presets_file)
+        destination = os.path.normcase(os.path.realpath(path))
+        if Path(path).suffix.lower() != '.json' or Path(destination).suffix.lower() != '.json':
+            raise ValueError("预设只能导出为 JSON 文件，请勿选择存档或数据库")
+        if Path(destination).is_relative_to(Path(get_resource_path('data/relic_optimizer')).resolve()):
+            raise ValueError("不能覆盖内置配装模板")
+        for filename in ('presets.json', 'presets_shop.json', 'presets_repo.json', 'presets_loadout.json',
+                         'screening_defaults/presets_shop.json', 'screening_defaults/presets_repo.json',
+                         'settings.json', 'optimizer_presets.json', 'optimizer_rules.json', 'shop_qualified_relics.json',
+                         'affix_catalog.json', 'build_requirements.json', 'default_presets.json',
+                         'official_relics.json', 'vessels.json'):
+            live = os.path.join(directory, filename)
+            for protected in (live, live + '.backup'):
+                if destination == os.path.normcase(os.path.realpath(protected)):
+                    raise ValueError("不能覆盖正在使用的预设或其备份，请选择其他导出位置")
+                if os.path.exists(path) and os.path.exists(protected) and os.path.samefile(path, protected):
+                    raise ValueError("导出目标指向正在使用的预设")
+        data = self._read_document(self.presets_file)
+        if getattr(self, 'scope', None):
+            data['_preset_scope'] = self.scope
+        if scoring is not None:
+            data['scoring'] = scoring
+        self._write_document(path, data)
+
+    def import_presets(self, path: str, *, allow_cross_scope: bool = False):
+        """验证后原子替换选定用途，另一侧及旧共享文件保持不变。"""
+        data = self._read_document(path)
+        source_scope = data.get('_preset_scope')
+        if self.scope == 'loadout':
+            if source_scope in ('shop', 'repo') or self._is_screening(data):
+                raise ValueError('不能将筛选预设导入配装库')
+        elif source_scope == 'loadout':
+            raise ValueError('不能将配装库导入自动筛选')
+        if source_scope and source_scope != getattr(self, 'scope', None) and not allow_cross_scope:
+            raise ValueError("导入文件来自另一用途，须明确确认目标后才能复制")
+        scoring = data.pop('scoring', None)
+        if self.scope:
+            data['_preset_scope'] = self.scope
+        else:
+            data.pop('_preset_scope', None)
+        # 导入是用户明确指定的快照，重启时也不得隐式追加内置预设。
+        data['default_catalog_version'] = max(3, data.get('default_catalog_version', 0))
+        target = Path(self.presets_file)
+        if target.exists():
+            if (self.scope in (None, 'repo') and self._is_screening(data)
+                    and not self.screening_only):
+                # 导入旧规则前先保留原配装库，包括用户修改过的流派。
+                grade_file = target.with_name('presets_loadout.json')
+                if not grade_file.exists():
+                    current = self._read_document(target)
+                    current.update(_preset_scope='loadout')
+                    self._write_document(grade_file, current, overwrite=False)
+            self._write_document(self.presets_file + '.backup', target.read_bytes())
+        self._write_document(self.presets_file, data)
+        self._apply_document(data)
+        return scoring
 
     def _initialize_default_presets(self):
         """初始化默认预设"""
@@ -132,8 +390,19 @@ class PresetManager:
             "is_active": True
         }
 
+    @property
+    def default_label(self):
+        pinned = self.scope in ('shop', 'repo') and (Path(self.presets_file).parent / 'screening_defaults').exists()
+        return '本地初始筛选预设' if pinned else '程序内置版本'
+
     def restore_bundled_defaults(self):
-        """Atomically replace user presets with bundled defaults."""
+        """仅重置当前用途；旧版筛选优先恢复本地初始规则。"""
+        initial = self._screening_default(self.presets_file)
+        if initial is not None:
+            self._write_document(self.presets_file, initial)
+            self._apply_document(initial)
+            self._vocab_cache.clear()
+            return
         with open(get_resource_path('data/default_presets.json'), encoding='utf-8') as source:
             bundled = json.load(source)
         fields = ('normal_general', 'deepnight_general', 'normal_dedicated',
@@ -145,15 +414,10 @@ class PresetManager:
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = {field: bundled[field] for field in fields}
         payload.update(version='2.0', default_catalog_version=3)
-        temporary = target.with_name(target.name + '.restore.tmp')
-        try:
-            temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
-            temporary.replace(target)
-        finally:
-            temporary.unlink(missing_ok=True)
-        for field in fields:
-            setattr(self, field, bundled[field])
-        self.default_catalog_version = 3
+        if self.scope:
+            payload['_preset_scope'] = self.scope
+        self._write_document(self.presets_file, payload)
+        self._apply_document(payload)
         self._vocab_cache.clear()
 
     def _merge_bundled_defaults(self):
@@ -269,6 +533,11 @@ class PresetManager:
             return self.deepnight_general
         return None
 
+    def _preset_tiers(self, affixes, tiers, inherited=()):
+        if self.screening_only and not tiers:
+            return None  # 不能给旧版勾选的词条凭空添加“次要”评分。
+        return self._checked_tiers(affixes, tiers, inherited)
+
     @staticmethod
     def _checked_tiers(affixes, tiers, inherited=()):
         if tiers is None:
@@ -294,21 +563,21 @@ class PresetManager:
     def update_general_preset(self, mode: str, affixes: List[str], affix_tiers=None,
                               negative_tiers=None, official_scores=None):
         """更新通用预设的词条"""
-        grades = self._checked_tiers(affixes, affix_tiers)
+        grades = self._preset_tiers(affixes, affix_tiers)
         if mode == "normal":
             preset = self.normal_general
         elif mode == "deepnight":
             preset = self.deepnight_general
         else:
             raise ValueError("未知遗物模式")
-        preset["affixes"] = affixes
+        preset = dict(preset, affixes=list(affixes))
         preset["affix_tiers"] = (grades if grades is not None else
                                  {a: t for a, t in preset.get("affix_tiers", {}).items() if a in affixes})
         if mode == "deepnight" and negative_tiers is not None:
             preset["negative_tiers"] = self._checked_negative_tiers(negative_tiers)
         if mode == 'normal' and official_scores is not None:
             preset['official_scores'] = self._checked_official_scores(official_scores)
-        self.save_presets()
+        _commit(self, **{mode + '_general': preset})
 
     # ==================== 专用预设操作 ====================
 
@@ -349,7 +618,7 @@ class PresetManager:
             required_affix_groups = self._validate_required_groups(required_affix_groups)
             required_affixes = [a for group in required_affix_groups for a in group]
         allowed_affixes = set(affixes) | self._active_general_affixes(mode)
-        if not set(required_affixes) <= allowed_affixes:
+        if not set(required_affixes) <= allowed_affixes - set(excluded_affixes or []):
             raise ValueError("必须词条必须属于有效词条")
         blacklist_exceptions = list(blacklist_exceptions or []) if mode == "deepnight" else []
         excluded = list(dict.fromkeys(excluded_affixes or []))
@@ -364,9 +633,9 @@ class PresetManager:
             "name": name,
             "type": preset_type,
             "affixes": list(affixes),
-            "affix_tiers": self._checked_tiers(affixes, affix_tiers,
+            "affix_tiers": self._preset_tiers(affixes, affix_tiers,
                                                self._active_general_affixes(mode)) or
-                           {a: "secondary" for a in affixes},
+                           ({} if self.screening_only else {a: "secondary" for a in affixes}),
             "excluded_affixes": excluded,
             "required_affixes": required_affixes,
             "blacklist_exceptions": blacklist_exceptions,
@@ -380,11 +649,7 @@ class PresetManager:
 
         if mode == "normal":
             preset["official_scores"] = self._checked_official_scores(official_scores)
-            self.normal_dedicated[preset_id] = preset
-        elif mode == "deepnight":
-            self.deepnight_whitelist_dedicated[preset_id] = preset
-
-        self.save_presets()
+        commit_dedicated(self, mode, {**presets, preset_id: preset})
         return preset_id
 
     def update_dedicated_preset(self, mode: str, preset_id: str, name: str = None, affixes: List[str] = None,
@@ -398,7 +663,8 @@ class PresetManager:
         if preset_id not in presets:
             raise ValueError(f"预设不存在: {preset_id}")
 
-        preset = presets[preset_id]
+        # 先验证完整改动，失败时不修改正在使用的预设。
+        preset = presets[preset_id].copy()
         useful = list(affixes) if affixes is not None else preset["affixes"]
         grouped_existing = "required_affix_groups" in preset
         if required_affix_groups is not None:
@@ -411,23 +677,22 @@ class PresetManager:
             groups = self._validate_required_groups(preset.get("required_affix_groups"))
             required = [a for group in groups for a in group]
         else:
-            required = (list(preset.get("required_affixes", [])) if affixes is None else
-                        [a for a in preset.get("required_affixes", []) if a in useful])
+            required = list(preset.get("required_affixes", []))
             groups = [[a] for a in required]
-        allowed_affixes = set(useful) | self._active_general_affixes(mode)
-        if (required_affix_groups is not None or required_affixes is not None or
-                affixes is not None) and not set(required) <= allowed_affixes:
-            raise ValueError("必须词条必须属于有效词条")
+        excluded = list(dict.fromkeys(excluded_affixes if excluded_affixes is not None
+                                       else preset.get("excluded_affixes", [])))
+        allowed_affixes = (set(useful) | self._active_general_affixes(mode)) - set(excluded)
+        if not set(required) <= allowed_affixes:
+            raise ValueError("必须词条必须属于有效词条，且不能排除")
         if name is not None:
             preset["name"] = name
         preset["affixes"] = useful
-        grades = self._checked_tiers(useful, affix_tiers, self._active_general_affixes(mode))
+        grades = self._preset_tiers(useful, affix_tiers, self._active_general_affixes(mode))
         preset["affix_tiers"] = (grades if grades is not None else
                                  {a: t for a, t in preset.get("affix_tiers", {}).items()
                                   if a in set(useful) | self._active_general_affixes(mode)})
         preset["required_affixes"] = required
-        if (required_affix_groups is not None or grouped_existing or
-                "required_affix_groups" in preset):
+        if required_affix_groups is not None or grouped_existing:
             preset["required_affix_groups"] = groups
         if blacklist_exceptions is not None:
             preset["blacklist_exceptions"] = list(blacklist_exceptions) if mode == "deepnight" else []
@@ -435,13 +700,13 @@ class PresetManager:
             preset["negative_tiers"] = self._checked_negative_tiers(negative_tiers)
         if mode == 'normal' and official_scores is not None:
             preset['official_scores'] = self._checked_official_scores(official_scores)
+        if set(excluded) & set(useful) or (excluded_affixes is not None and
+                                           not set(excluded) <= self._active_general_affixes(mode)):
+            raise ValueError("排除词条必须来自通用预设，且不能同时作为专属词条")
         if excluded_affixes is not None:
-            excluded = list(dict.fromkeys(excluded_affixes))
-            if not set(excluded) <= self._active_general_affixes(mode) or set(excluded) & set(useful):
-                raise ValueError("排除词条必须来自通用预设，且不能同时作为专属词条")
             preset["excluded_affixes"] = excluded
 
-        self.save_presets()
+        commit_dedicated(self, mode, {**presets, preset_id: preset})
 
     @staticmethod
     def _checked_official_scores(scores):
@@ -479,16 +744,17 @@ class PresetManager:
         presets = self.get_dedicated_presets(mode)
 
         if preset_id in presets:
-            del presets[preset_id]
-            self.save_presets()
+            updated = presets.copy()
+            del updated[preset_id]
+            commit_dedicated(self, mode, updated)
 
     def toggle_preset_active(self, mode: str, preset_id: str):
         """切换预设激活状态"""
         presets = self.get_dedicated_presets(mode)
 
         if preset_id in presets:
-            presets[preset_id]["is_active"] = not presets[preset_id].get("is_active", True)
-            self.save_presets()
+            changed = dict(presets[preset_id], is_active=not presets[preset_id].get("is_active", True))
+            commit_dedicated(self, mode, {**presets, preset_id: changed})
 
     def move_preset(self, mode: str, preset_id: str, direction: str):
         """
@@ -516,17 +782,7 @@ class PresetManager:
         else:
             return
 
-        # 重建预设字典以保持新的顺序
-        new_presets = {}
-        for pid in preset_ids:
-            new_presets[pid] = presets[pid]
-
-        if mode == "normal":
-            self.normal_dedicated = new_presets
-        elif mode == "deepnight":
-            self.deepnight_whitelist_dedicated = new_presets
-
-        self.save_presets()
+        commit_dedicated(self, mode, {pid: presets[pid] for pid in preset_ids})
 
     # ==================== 黑名单预设操作 ====================
 
@@ -536,5 +792,4 @@ class PresetManager:
 
     def update_blacklist_preset(self, affixes: List[str]):
         """更新黑名单预设的词条"""
-        self.deepnight_blacklist["affixes"] = affixes
-        self.save_presets()
+        _commit(self, deepnight_blacklist=dict(self.deepnight_blacklist, affixes=list(affixes)))

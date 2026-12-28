@@ -3,6 +3,9 @@
 from PySide6.QtCore import QSize
 import sys
 
+APP_NAME = "Relic Loom"
+APP_VERSION = "1.0.0"
+
 # 导航栏配置
 NAVIGATION_CONFIG = {
     "icon_size": QSize(32, 32),  # 图标大小

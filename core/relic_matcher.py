@@ -5,6 +5,22 @@ from core.relic_scoring import (normalize_scoring, normalize_affix_tiers,
                                 normalize_preset_negative_tiers, POSITIVE_TIERS)
 
 
+# 同一无等级词条 (7030900) 在存档词库和游戏界面中的名称；不包含 +1 / +2。
+_GREASE = '涂抹油脂类道具时，能额外提升物理攻击力'
+_LEGACY_GREASE = '涂抹油脂类道具时，能额外提升攻击力'
+_GREASE_NAMES = frozenset((_GREASE, _LEGACY_GREASE))
+
+
+def _resolve_effect_names(names, excluded, local):
+    """同一效果只计一次。专用预设优先，任一名称被排除都不能绕过。"""
+    if not names.isdisjoint(_GREASE_NAMES):
+        if not excluded.isdisjoint(_GREASE_NAMES):
+            names.difference_update(_GREASE_NAMES)
+        elif _GREASE_NAMES <= names:
+            names.discard(_GREASE if _LEGACY_GREASE in local and _GREASE not in local else _LEGACY_GREASE)
+    return names
+
+
 @dataclass
 class PresetMatch:
     preset_id: str
@@ -69,11 +85,18 @@ def _required_groups(preset):
     return ([[a] for a in flat], flat, True)
 
 
+def _active_presets(presets):
+    candidates = presets.values() if isinstance(presets, dict) else (presets or [])
+    return [p for p in candidates if p.get('is_active', True)]
+
+
 def match_relic(observation, general_preset, dedicated_presets, blacklist_preset=None,
                 threshold=2, general_fallback='no_active', scoring_config=None,
-                mode='normal') -> MatchResult:
+                mode='normal', *, screening=False) -> MatchResult:
     """Fallback: repository=no_active; shop=always (only if no dedicated qualifies).
 
+    Automatic screening counts selected native positives regardless of loadout
+    grades. Direct scoring callers retain their original grading semantics.
     Known positive subsets can justify keeping an uncertain relic. Perfect status
     requires a complete observation, since unseen negatives may invalidate it.
     Invalid rule configuration also blocks destructive decisions.
@@ -82,8 +105,8 @@ def match_relic(observation, general_preset, dedicated_presets, blacklist_preset
         raise ValueError('Unknown general fallback policy')
     if threshold < 1:
         raise ValueError('Threshold must be positive')
-    scoring = normalize_scoring(scoring_config)
-    score_enabled = scoring['enabled']
+    scoring = None if screening else normalize_scoring(scoring_config)
+    score_enabled = not screening and scoring['enabled']
     if mode not in ('normal', 'deepnight'):
         raise ValueError('Unknown relic mode')
     affixes = observation.get('affixes') or []
@@ -92,6 +115,9 @@ def match_relic(observation, general_preset, dedicated_presets, blacklist_preset
     positives = {a['cleaned_text'] for a in known if a['is_positive']}
     negatives = {a['cleaned_text'] for a in known if not a['is_positive']}
     all_known = {a['cleaned_text'] for a in known}
+    if not positives.isdisjoint(_GREASE_NAMES):
+        positives.update(_GREASE_NAMES)
+        all_known.update(_GREASE_NAMES)
     unknown_count = max(int(observation.get('unknown_count', 0)),
                         len(observation.get('correction_failed_affixes') or [])
                         + len(affixes) - len(known)
@@ -122,8 +148,7 @@ def match_relic(observation, general_preset, dedicated_presets, blacklist_preset
     blacklist = set()
     if blacklist_preset and blacklist_preset.get('is_active', True):
         blacklist, _ = values(blacklist_preset, 'affixes')
-    candidates = dedicated_presets.values() if isinstance(dedicated_presets, dict) else (dedicated_presets or [])
-    active = [p for p in candidates if p.get('is_active', True)]
+    active = _active_presets(dedicated_presets)
     matches = []
 
     def evaluate(preset, dedicated=True):
@@ -135,14 +160,15 @@ def match_relic(observation, general_preset, dedicated_presets, blacklist_preset
         exceptions, exceptions_valid = (values(preset, 'blacklist_exceptions')
                                         if dedicated and not score_enabled else (set(), True))
         excluded, excluded_valid = (values(preset, 'excluded_affixes')
-                                    if dedicated and score_enabled else (set(), True))
+                                    if dedicated and (screening or score_enabled) else (set(), True))
         available = (useful | (general if dedicated and general_preset
                                and general_preset.get('is_active', True) else set())) - excluded
         valid = useful_valid and required_valid and exceptions_valid and required <= available
         valid = valid and excluded_valid and not (excluded & useful)
         invalid_config |= not valid
         exceptions &= blacklist
-        matched = sorted(positives & available - blacklist)
+        effective = positives & available - blacklist
+        matched = sorted(_resolve_effect_names(effective, blacklist | excluded, useful))
         missing_groups = [group for group in required_groups
                           if not (set(group) & positives)]
         missing = [" 或 ".join(group) for group in missing_groups]
@@ -170,6 +196,8 @@ def match_relic(observation, general_preset, dedicated_presets, blacklist_preset
             reclassified = (sorted(name for name in negatives
                                    if negative_tiers.get(name) in POSITIVE_TIERS)
                             if mode == 'deepnight' else [])
+            if not valid:
+                matched = []  # 无效等级映射不应触发查表异常，也不能授权操作。
             penalized = [name for name in matched if tiers.get(name) not in POSITIVE_TIERS]
             for name in penalized:
                 points = scoring['deepnight']['negative'][tiers[name]]
@@ -202,10 +230,11 @@ def match_relic(observation, general_preset, dedicated_presets, blacklist_preset
                        and not any(negative_tiers.get(name) == 'unacceptable'
                                    for name in negatives))
         else:
-            inherited_tiers, _ = normalize_affix_tiers(general_preset or {})
-            local_tiers, _ = normalize_affix_tiers(preset)
-            effective_tiers = {**inherited_tiers, **local_tiers} if dedicated else local_tiers
-            matched = [name for name in matched if effective_tiers.get(name, 'secondary') in POSITIVE_TIERS]
+            if not screening:
+                inherited_tiers, _ = normalize_affix_tiers(general_preset or {})
+                local_tiers, _ = normalize_affix_tiers(preset)
+                effective_tiers = {**inherited_tiers, **local_tiers} if dedicated else local_tiers
+                matched = [name for name in matched if effective_tiers.get(name, 'secondary') in POSITIVE_TIERS]
             qualified = valid and not missing_groups and not hits and len(matched) >= threshold
             perfect = qualified and dedicated and len(matched) >= 3 and observation_certain
         return PresetMatch(str(preset.get('id', preset.get('name', ''))), preset.get('name', ''),
@@ -276,16 +305,41 @@ def log_match(result, index, log):
         log(f'{reason}；保留，禁止售出/取消收藏', 'WARNING')
 
 
+def repository_rule_capacity(general_preset, dedicated_presets, blacklist_preset=None,
+                             scoring_config=None, mode="normal", *, general_fallback="no_active"):
+    """自动筛选上界：通用与单个专用合并，分级与旧评分参数不参与计数。"""
+    general = general_preset or {}
+    common = set(general.get('affixes', [])) if general.get('is_active', True) else set()
+    blacklist = blacklist_preset or {}
+    blocked = set(blacklist.get('affixes', [])) if blacklist.get('is_active', True) else set()
+    active = _active_presets(dedicated_presets)
+    if not active or general_fallback == 'always':
+        active.append({})  # 商店可单独回退到通用；仓库仅在没有启用专用时回退。
+    maximum = 0
+    for preset in active:
+        groups, _, _ = _required_groups(preset)
+        veto = blocked - set(preset.get('blacklist_exceptions', []))
+        if any(set(group) <= veto for group in groups):
+            continue
+        local = set(preset.get('affixes', []))
+        excluded = set(preset.get('excluded_affixes', [])) | blocked
+        names = (common | local) - excluded
+        _resolve_effect_names(names, excluded, local)
+        maximum = max(maximum, sum(bool(name.strip()) for name in names))
+    return maximum
+
+
 def preset_configuration_errors(general_preset, dedicated_presets, blacklist_preset=None,
-                                scoring_config=None, mode="normal"):
+                                scoring_config=None, mode="normal", *, screening=False):
     """Validate before purchasing, using the same rules as actual matching."""
     result = match_relic({'success': True, 'affixes': []}, general_preset,
                          dedicated_presets, blacklist_preset, general_fallback='always',
-                         scoring_config=scoring_config, mode=mode)
+                         scoring_config=scoring_config, mode=mode, screening=screening)
     invalid = [m for m in result.preset_matches if not m.configuration_valid]
     if result.candidate_match and not result.candidate_match.configuration_valid and result.candidate_match not in invalid:
         invalid.append(result.candidate_match)
-    errors = [f'预设「{m.preset_name}」配置无效，请检查词条等级、继承排除及旧版必须词条组' for m in invalid]
+    hint = '必须词条组、通用排除及黑名单例外' if screening else '词条等级、继承排除及旧版必须词条组'
+    errors = [f'预设「{m.preset_name}」配置无效，请检查{hint}' for m in invalid]
     if not errors and any('配置无效' in r or '格式' in r for r in result.uncertainty_reasons):
         errors = list(result.uncertainty_reasons)
     return errors

@@ -9,16 +9,18 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                QDialog, QTreeWidget, QTreeWidgetItem)
 from PySide6.QtCore import Qt, Signal, QThread, QTimer
 from PySide6.QtGui import QFont, QIntValidator
-import keyboard
 from qfluentwidgets import (CardWidget, PrimaryPushButton, PushButton,
                            ComboBox, MessageBox, InfoBar, InfoBarPosition)
 
-from core.preset_manager import PresetManager, PRESET_TYPE_NORMAL_WHITELIST, PRESET_TYPE_DEEPNIGHT_WHITELIST
+from core.utils.storage import write_json
+from ui.task_guard import can_start, page_settings, set_task_ready, task_settings, write_failed, writes_data
+from core.preset_manager import commit_dedicated, set_all_active, PresetManager, PRESET_TYPE_NORMAL_WHITELIST, PRESET_TYPE_DEEPNIGHT_WHITELIST
 from core.relic_scoring import normalize_scoring
 from ui.components.logger_widget import LoggerWidget
 from core.utils import get_user_data_path
 import json
 import os
+import win32gui
 
 
 # 合格遗物数据文件路径
@@ -29,14 +31,13 @@ QUALIFIED_RELICS_FILE = get_user_data_path("data/shop_qualified_relics.json")
 class ShopThread(QThread):
     """商店购买线程"""
     log_signal = Signal(str, str)  # (message, level)
-    finished_signal = Signal()
     qualified_relic_signal = Signal(dict)  # 合格遗物信息
     triple_signal = Signal(dict)
     stats_signal = Signal(dict)  # 统计信息
 
     def __init__(self, shop_automation, mode, version, stop_currency, require_double,
                  sl_mode_enabled=False, sl_qualified_target=0,
-                 save_manager=None, steam_id="", backup_path=""):
+                 save_manager=None, steam_id="", backup_path="", preset_snapshot=None):
         super().__init__()
         self.shop_automation = shop_automation
         self.mode = mode
@@ -48,6 +49,7 @@ class ShopThread(QThread):
         self.save_manager = save_manager
         self.steam_id = steam_id
         self.backup_path = backup_path
+        self.preset_snapshot = preset_snapshot
 
     def run(self):
         """运行商店购买"""
@@ -64,27 +66,32 @@ class ShopThread(QThread):
                 save_manager=self.save_manager,
                 steam_id=self.steam_id,
                 backup_path=self.backup_path,
-                triple_callback=self.triple_signal.emit
+                triple_callback=self.triple_signal.emit,
+                cancelled=self.isInterruptionRequested,
+                preset_snapshot=self.preset_snapshot,
             )
 
+            failure = getattr(self.shop_automation, 'write_error', None)
+            if isinstance(failure, str) and failure:
+                return
             # 购买完成后，发送所有合格遗物信息
             for relic_info in self.shop_automation.qualified_relics:
                 self.qualified_relic_signal.emit(relic_info)
 
         except Exception as e:
-            self.log_signal.emit(f"购买过程出错: {e}", "ERROR")
-        finally:
-            self.finished_signal.emit()
+            self.shop_automation.stop_reason = 'error'
+            self.log_signal.emit(f"商店任务出错: {e}", "ERROR")
 
 
 # 导入PresetCard和DragDropContainer from page_repo
-from ui.pages.page_repo import (PresetCard, DragDropContainer, refresh_one_preset_card,
-                                add_one_preset_card, remove_one_preset_card, make_dedicated_card)
+from ui.pages.page_repo import (SCREENING_NOTICE, PresetCard, DragDropContainer, refresh_one_preset_card,
+                                add_one_preset_card, remove_one_preset_card, make_dedicated_card, show_grades)
 
 
 class PageShop(QWidget):
     """商店筛选页面"""
     settings_changed = Signal()
+    shopping_finished = Signal()
     preset_activation_changed = Signal(str)
     presets_modified = Signal()  # 预设修改信号
     preset_updated = Signal(str, str)
@@ -95,7 +102,7 @@ class PageShop(QWidget):
         self.setObjectName("PageShop")
 
         # 初始化组件
-        self.preset_manager = preset_manager if preset_manager else PresetManager()
+        self.preset_manager = preset_manager if preset_manager else PresetManager(scope="shop")
         self.ocr_engine = None  # 延迟加载，初始为 None
 
         # 商店自动化实例（延迟初始化）
@@ -141,26 +148,17 @@ class PageShop(QWidget):
     def set_ocr_engine(self, engine):
         """设置 OCR 引擎（异步加载完成后调用）"""
         self.ocr_engine = engine
-        self.start_btn.setEnabled(True)
+        set_task_ready(self, engine is not None and self.shop_thread is None and self.stop_retry_btn.isHidden())
         self.start_btn.setText("开始购买(F10)")
 
     def _load_settings(self) -> dict:
-        """加载设置"""
-        settings_file = get_user_data_path("data/settings.json")
-        try:
-            if os.path.exists(settings_file):
-                with open(settings_file, "r", encoding="utf-8") as f:
-                    settings = json.load(f)
-                return settings if isinstance(settings, dict) else {}
-        except (OSError, ValueError):
-            pass
-
-        return {}
-
+        return page_settings(self, get_user_data_path('data/settings.json'))
 
     def update_settings(self, settings: dict):
         """外部更新设置（由设置页面信号触发）"""
         self.settings = settings
+        if self.shop_thread is None:
+            set_task_ready(self, self.ocr_engine is not None and self.stop_retry_btn.isHidden())
         self._update_stop_condition_ui()
         self.refresh_scoring_display(settings)
 
@@ -185,6 +183,9 @@ class PageShop(QWidget):
         title.setStyleSheet("font-size: 24pt; font-weight: bold;")
         layout.addWidget(title)
 
+        self.stop_retry_btn = PushButton("F11 停止键不可用，已禁止启动。释放 F11 后点此重新注册")
+        self.stop_retry_btn.hide()
+        layout.addWidget(self.stop_retry_btn)
         # 顶部工具栏
         toolbar = self._create_toolbar()
         layout.addWidget(toolbar)
@@ -209,30 +210,13 @@ class PageShop(QWidget):
 
         layout.addWidget(splitter, 1)
 
-        # 设置快捷键
-        self._setup_shortcuts()
-
-    def _setup_shortcuts(self):
-        """设置全局快捷键"""
-        # F10 开始购买
-        keyboard.add_hotkey('F10', self._on_start_shortcut, suppress=False)
-        # F11 停止购买
-        keyboard.add_hotkey('F11', self._on_stop_shortcut, suppress=False)
-
     def _on_start_shortcut(self):
-        """F10 快捷键触发开始"""
-        repo = getattr(self.window(), "repo_page", None)
-        if repo and repo.cleaning_thread and repo.cleaning_thread.isRunning():
-            return
-        if self.isVisible() and self.start_btn.isEnabled():
-            from PySide6.QtCore import QMetaObject, Qt as QtCore_Qt
-            QMetaObject.invokeMethod(self, "_start_shopping", QtCore_Qt.QueuedConnection)
+        if self.shop_thread is None and self.start_btn.isEnabled():
+            self._start_shopping()
 
     def _on_stop_shortcut(self):
-        """F11 快捷键触发停止"""
-        if self.isVisible() and self.stop_btn.isEnabled():
-            from PySide6.QtCore import QMetaObject, Qt as QtCore_Qt
-            QMetaObject.invokeMethod(self, "_stop_shopping", QtCore_Qt.QueuedConnection)
+        if self.stop_btn.isEnabled():
+            self._stop_shopping()
 
     def _create_toolbar(self) -> CardWidget:
         """创建顶部工具栏"""
@@ -317,7 +301,7 @@ class PageShop(QWidget):
         return card
 
     def _create_preset_panel(self) -> QWidget:
-        """创建预设面板（与仓库清理共享）"""
+        """创建商店预设面板"""
         panel = QWidget()
         panel.setMinimumWidth(400)  # 设置最小宽度
         layout = QVBoxLayout(panel)
@@ -339,6 +323,9 @@ class PageShop(QWidget):
         restore.clicked.connect(self._restore_default_presets)
         header.addWidget(restore)
         layout.addLayout(header)
+        notice = QLabel(SCREENING_NOTICE)
+        notice.setWordWrap(True)
+        layout.addWidget(notice)
 
         # 滚动区域
         scroll = QScrollArea()
@@ -355,20 +342,17 @@ class PageShop(QWidget):
 
         return panel
 
+    @writes_data
     def _restore_default_presets(self):
+        source = self.preset_manager.default_label
         prompt = MessageBox('确认恢复默认预设',
-                            '这会将普通、深夜的通用和专用预设全部恢复为程序内置版本。'
-                            '确定继续吗？', self)
+                            f'这会将当前用途的普通、深夜预设恢复为{source}。确定继续吗？', self)
         if prompt.exec() != MessageBox.Accepted:
             return
-        try:
-            self.preset_manager.restore_bundled_defaults()
-        except Exception as exc:
-            MessageBox('恢复失败', str(exc), self).exec()
-            return
+        self.preset_manager.restore_bundled_defaults()
         self._refresh_presets()
         self.presets_modified.emit()
-        InfoBar.success('已恢复默认预设', '普通与深夜预设已恢复为程序内置版本', parent=self)
+        InfoBar.success('已恢复默认预设', f'普通与深夜预设已恢复为{source}', parent=self)
 
     def _create_right_panel(self) -> QWidget:
         """创建右侧面板（日志+仪表盘）"""
@@ -484,7 +468,7 @@ class PageShop(QWidget):
                 item.widget().deleteLater()
 
         mode = "normal" if self.mode_combo.currentIndex() == 0 else "deepnight"
-        score_enabled = normalize_scoring(self.settings.get("scoring"))["enabled"]
+        score_enabled = show_grades(self, self.settings)
 
         self._displayed_score_enabled = score_enabled
 
@@ -524,6 +508,7 @@ class PageShop(QWidget):
 
         self.preset_layout.addStretch()
 
+    @writes_data
     def _handle_preset_reorder(self, source_id: str, target_id: str):
         """处理预设拖放排序"""
         mode = "normal" if self.mode_combo.currentIndex() == 0 else "deepnight"
@@ -539,22 +524,12 @@ class PageShop(QWidget):
         # 交换位置
         preset_ids[source_index], preset_ids[target_index] = preset_ids[target_index], preset_ids[source_index]
 
-        # 重建预设字典以保持新的顺序
-        new_presets = {}
-        for pid in preset_ids:
-            new_presets[pid] = presets[pid]
-
-        if mode == "normal":
-            self.preset_manager.normal_dedicated = new_presets
-        elif mode == "deepnight":
-            self.preset_manager.deepnight_whitelist_dedicated = new_presets
-
-        self.preset_manager.save_presets()
+        commit_dedicated(self.preset_manager, mode, {pid: presets[pid] for pid in preset_ids})
         self._refresh_presets()
         self.presets_modified.emit()  # 发出预设修改信号
 
     def refresh_scoring_display(self, settings):
-        enabled = normalize_scoring(settings.get('scoring'))['enabled']
+        enabled = show_grades(self, settings)
         if getattr(self, '_presets_loaded', False) and enabled != self._displayed_score_enabled:
             self._refresh_presets()
 
@@ -590,6 +565,7 @@ class PageShop(QWidget):
                                     self._save_general_preset(mode, affixes, tiers, negative, official))
         dialog.exec()
 
+    @writes_data
     def _save_general_preset(self, mode: str, affixes: list, tiers=None, negative=None, official=None):
         """保存通用预设"""
         self.preset_manager.update_general_preset(mode, affixes, tiers, negative,
@@ -611,10 +587,12 @@ class PageShop(QWidget):
             MessageBox("错误", "专用预设数量已达上限（500个）", self).exec()
             return
 
-        character_dialog = PresetCharacterDialog(self)
-        if character_dialog.exec() != PresetCharacterDialog.Accepted:
-            return
-        character = character_dialog.selected_character()
+        character = None
+        if not self.preset_manager.screening_only:
+            character_dialog = PresetCharacterDialog(self)
+            if character_dialog.exec() != PresetCharacterDialog.Accepted:
+                return
+            character = character_dialog.selected_character()
 
         vocab = self.preset_manager.load_vocabulary(
             PRESET_TYPE_NORMAL_WHITELIST if mode == "normal" else PRESET_TYPE_DEEPNIGHT_WHITELIST,
@@ -624,7 +602,7 @@ class PageShop(QWidget):
         general = self.preset_manager.get_general_preset(mode)
         dialog = PresetEditDialog(vocab, None, is_general=False, parent=self, mode=mode,
                                   new_character=character,
-                                  suggested_name=next_preset_title(character, dedicated_presets),
+                                  suggested_name=next_preset_title(character, dedicated_presets) if character else '',
                                   inherited_vocabulary=general.get("affixes", [])
                                   if general and general.get("is_active", True) else [],
                                   inherited_tiers=general.get("affix_tiers", {}) if general else {},
@@ -634,13 +612,17 @@ class PageShop(QWidget):
                                   exception_vocabulary=self.preset_manager.load_vocabulary("deepnight_blacklist")
                                   if mode == "deepnight" else [])
         dialog.graded_saved.connect(lambda pid, name, affixes, tiers, negative, excluded, official:
-                                    self._save_dedicated_preset(mode, name, affixes, tiers, negative, excluded, official))
+                                    self._save_dedicated_preset(mode, name, affixes, tiers, negative, excluded, official,
+                                        **dialog.rule_options()))
         dialog.exec()
 
-    def _save_dedicated_preset(self, mode: str, name: str, affixes: list, tiers=None, negative=None, excluded=None, official=None):
+    @writes_data
+    def _save_dedicated_preset(self, mode: str, name: str, affixes: list, tiers=None, negative=None, excluded=None, official=None,
+                                *, required_affix_groups=None, blacklist_exceptions=None):
         """保存专用预设"""
         preset_id = self.preset_manager.create_dedicated_preset(mode, name, affixes,
-                                                    blacklist_exceptions=[], required_affix_groups=[],
+                                                    blacklist_exceptions=blacklist_exceptions,
+                                                    required_affix_groups=required_affix_groups,
                                                     affix_tiers=tiers, negative_tiers=negative,
                                                     excluded_affixes=excluded,
                                                     official_scores=official if mode == 'normal' else None)
@@ -675,15 +657,19 @@ class PageShop(QWidget):
                                   exception_vocabulary=self.preset_manager.load_vocabulary("deepnight_blacklist")
                                   if mode == "deepnight" else [])
         dialog.graded_saved.connect(lambda pid, name, affixes, tiers, negative, excluded, official:
-                                    self._update_dedicated_preset(mode, pid, name, affixes, tiers, negative, excluded, official))
+                                    self._update_dedicated_preset(mode, pid, name, affixes, tiers, negative, excluded, official,
+                                        **dialog.rule_options()))
         dialog.exec()
 
-    def _update_dedicated_preset(self, mode: str, preset_id: str, name: str, affixes: list, tiers=None, negative=None, excluded=None, official=None):
+    @writes_data
+    def _update_dedicated_preset(self, mode: str, preset_id: str, name: str, affixes: list, tiers=None, negative=None, excluded=None, official=None,
+                                *, required_affix_groups=None, blacklist_exceptions=None):
         """更新专用预设"""
         try:
             self.preset_manager.update_dedicated_preset(
                 mode, preset_id, name, affixes,
-                blacklist_exceptions=[], required_affix_groups=[], affix_tiers=tiers,
+                blacklist_exceptions=blacklist_exceptions,
+                required_affix_groups=required_affix_groups, affix_tiers=tiers,
                 negative_tiers=negative, excluded_affixes=excluded,
                 official_scores=official if mode == 'normal' else None)
         except ValueError as e:
@@ -694,6 +680,7 @@ class PageShop(QWidget):
         self.preset_updated.emit(mode, preset_id)
         InfoBar.success("保存成功", f"专用预设 \"{name}\" 已更新", parent=self)
 
+    @writes_data
     def _delete_preset(self, preset_id: str):
         """删除预设"""
         mode = "normal" if self.mode_combo.currentIndex() == 0 else "deepnight"
@@ -709,19 +696,17 @@ class PageShop(QWidget):
             self.preset_list_changed.emit(mode, preset_id, 'delete')
             InfoBar.success("删除成功", f"预设 \"{preset['name']}\" 已删除", parent=self)
 
+    @writes_data
     def _toggle_preset(self, preset_id: str):
         mode = "normal" if self.mode_combo.currentIndex() == 0 else "deepnight"
         self.preset_manager.toggle_preset_active(mode, preset_id)
         self.preset_activation_changed.emit(mode)
 
+    @writes_data
     def _set_all_presets_active(self, active):
         mode = "normal" if self.mode_combo.currentIndex() == 0 else "deepnight"
-        presets = self.preset_manager.get_dedicated_presets(mode)
-        if not any(p.get('is_active', True) != active for p in presets.values()):
+        if not set_all_active(self.preset_manager, mode, active):
             return
-        for preset in presets.values():
-            preset['is_active'] = active
-        self.preset_manager.save_presets()
         from ui.pages.page_repo import sync_preset_activation
         sync_preset_activation(self, mode)
         self.preset_activation_changed.emit(mode)
@@ -740,15 +725,22 @@ class PageShop(QWidget):
         dialog.preset_saved.connect(lambda pid, name, affixes: self._save_blacklist_preset(affixes))
         dialog.exec()
 
+    @writes_data
     def _save_blacklist_preset(self, affixes: list):
         """保存黑名单预设"""
         self.preset_manager.update_blacklist_preset(affixes)
         self._refresh_presets()
+        self.presets_modified.emit()
         InfoBar.success("保存成功", "黑名单预设已更新", parent=self)
 
     def _start_shopping(self):
-        """开始购买"""
-        if self.shop_thread and self.shop_thread.isRunning():
+        if not can_start(self):
+            return
+        repo = getattr(self.window(), "repo_page", None)
+        if repo and repo.cleaning_thread is not None:
+            self._on_log("仓库操作仍在运行，请先停止仓库任务。", "WARNING")
+            return
+        if self.shop_thread is not None:
             InfoBar.warning("提示", "购买正在进行中", parent=self)
             return
 
@@ -757,7 +749,10 @@ class PageShop(QWidget):
             InfoBar.error("错误", "OCR 引擎未加载，请稍后再试", parent=self)
             return
 
-        self.settings = self._load_settings()
+        settings = task_settings(self)
+        if settings is None:
+            return
+        self.settings = settings
         if self.shop_automation:
             self.shop_automation.settings = self.settings
             self.shop_automation.repo_filter.settings = self.settings
@@ -775,6 +770,14 @@ class PageShop(QWidget):
                 self.settings
             )
 
+        # F10 是全局快捷键。在其他程序里误按时，不得触发购买或覆盖 SL 备份。
+        if win32gui.GetForegroundWindow() != int(self.window().winId()):
+            target = self.shop_automation.repo_filter
+            target.refresh_window_info()
+            if not target.game_window or win32gui.GetForegroundWindow() != target.game_window._hWnd:
+                self._on_log("请先切换到游戏或本工具，再启动商店筛选。", "WARNING")
+                return
+
         # 获取参数
         mode = "normal" if self.mode_combo.currentIndex() == 0 else "deepnight"
         version = "new" if self.version_combo.currentIndex() == 0 else "old"
@@ -789,34 +792,31 @@ class PageShop(QWidget):
         steam_id = ""
         backup_path = ""
 
-        # SL 模式：备份存档
-        if sl_mode_enabled and sl_qualified_target > 0:
-            from core.save_manager import SaveManager
-            steam_path = self.settings.get("steam_path", "")
-            save_manager = SaveManager(steam_path)
-            steam_id = save_manager.get_most_recent_user()
-
-            if not steam_id:
-                InfoBar.error("错误", "未检测到Steam用户，无法使用合格遗物数量停止功能", parent=self)
-                return
-
-            # 备份存档
-            backup_dir = os.path.join(save_manager.BACKUP_DIR, steam_id)
-            existing_path = os.path.join(backup_dir, "sl_auto_backup.sl2")
-            if os.path.exists(existing_path):
-                # 已有自动备份，覆盖更新
-                os.remove(existing_path)
-
-            success, msg = save_manager.backup_save(steam_id, "sl_auto_backup")
-            if not success:
-                InfoBar.error("错误", f"存档备份失败: {msg}", parent=self)
-                return
-            backup_path = existing_path
+        try:
+            if sl_mode_enabled and not self.sl_target_input.hasAcceptableInput():
+                raise ValueError("请输入 1 到 999 之间的合格遗物数量。")
+            preset_snapshot = self.shop_automation.prepare_rules(mode, require_double)
+            if sl_mode_enabled:
+                from core.save_manager import SaveManager
+                save_manager = SaveManager(self.settings.get("steam_path", ""))
+                steam_id = save_manager.get_most_recent_user()
+                if not steam_id:
+                    raise ValueError("未检测到 Steam 用户，不能使用合格遗物数量停止。")
+                backup_path = save_manager.prepare_sl_backup(steam_id)
+        except ValueError as exc:
+            self._on_log(str(exc), 'ERROR')
+            InfoBar.error("商店未启动", str(exc), parent=self)
+            return
+        except OSError as exc:
+            write_failed(self, f"商店回滚点不可用：{exc}")
+            return
 
         # 清空日志和统计
         self.logger.clear()
         if self.log_manager:
             self.log_manager.clear_all()  # 清空所有订阅者的日志
+        if normalize_scoring(self.settings.get('scoring'))['enabled']:
+            self._on_log(SCREENING_NOTICE, "WARNING")
         self.stats = {
             "total_purchased": 0,
             "qualified": 0,
@@ -846,28 +846,25 @@ class PageShop(QWidget):
             sl_qualified_target=sl_qualified_target,
             save_manager=save_manager,
             steam_id=steam_id,
-            backup_path=backup_path
+            backup_path=backup_path,
+            preset_snapshot=preset_snapshot
         )
+        if sl_mode_enabled and sl_qualified_target > 0:
+            self._launch_thread(f"开始购买遗物（目标: {sl_qualified_target}个合格遗物）...")
+        else:
+            self._launch_thread("开始购买遗物...")
+
+    def _launch_thread(self, message):
         self.shop_thread.triple_signal.connect(self._add_triple)
         self.shop_thread.log_signal.connect(self._on_log)
         self.shop_thread.qualified_relic_signal.connect(self._add_qualified_relic)
         self.shop_thread.stats_signal.connect(self._update_stats_from_signal)
-        self.shop_thread.finished_signal.connect(self._on_shopping_finished)
-        self.shop_thread.start()
-
-        # 更新按钮状态
-        self.start_btn.setEnabled(False)
+        self.shop_thread.finished.connect(self._on_shopping_finished)
+        self.shop_thread.finished.connect(self.shop_thread.deleteLater)
+        set_task_ready(self, False)
         self.stop_btn.setEnabled(True)
-
-        if sl_mode_enabled and sl_qualified_target > 0:
-            log_msg = f"开始购买遗物（目标: {sl_qualified_target}个合格遗物）..."
-        else:
-            log_msg = "开始购买遗物..."
-
-        if self.log_manager:
-            self.log_manager.log(log_msg, "INFO")
-        else:
-            self.logger.log(log_msg, "INFO")
+        self._on_log(message, "INFO")
+        self.shop_thread.start()
 
     def _on_log(self, message: str, level: str):
         """处理日志信号"""
@@ -878,6 +875,8 @@ class PageShop(QWidget):
 
     def _stop_shopping(self):
         """停止购买"""
+        if self.shop_thread is not None:
+            self.shop_thread.requestInterruption()
         if self.shop_automation:
             self.shop_automation.stop()
             if self.log_manager:
@@ -887,9 +886,18 @@ class PageShop(QWidget):
 
     def _on_shopping_finished(self):
         """购买完成"""
-        self.start_btn.setEnabled(True)
+        self.shop_thread = None
+        set_task_ready(self, self.ocr_engine is not None and self.stop_retry_btn.isHidden())
         self.stop_btn.setEnabled(False)
+        self.shopping_finished.emit()
         reason = self.shop_automation.stop_reason
+        failure = getattr(self.shop_automation, 'write_error', None)
+        if isinstance(failure, str) and failure:
+            write_failed(self, failure)
+            return
+        if getattr(self.window(), '_write_blocked', False):
+            set_task_ready(self, False)
+            return
         messages = {
             "perfect_relic": ("发现完美遗物，已保留并停止购买", "SUCCESS"),
             "manual": ("购买已手动停止", "WARNING"),
@@ -920,7 +928,7 @@ class PageShop(QWidget):
         dialog.resize(820, 560)
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(24, 20, 24, 20)
-        note = QLabel('统计本次开始购买后的三有效结果，含评分未达标及 SL 还原前的结果；不代表当前库存。')
+        note = QLabel('统计本次购买中有三条有效正面词条的遗物，含未满足必须组、命中黑名单或 SL 还原前的结果；不代表当前库存。')
         note.setWordWrap(True)
         layout.addWidget(note)
         tree = QTreeWidget()
@@ -946,15 +954,12 @@ class PageShop(QWidget):
             self._triple_empty = None
             dialog.deleteLater()
 
+    @writes_data
     def _add_qualified_relic(self, relic_info: dict):
-        """添加合格遗物到UI和持久化存储"""
-        # 添加到内存
+        if getattr(self.window(), '_write_blocked', False):
+            return
+        write_json(QUALIFIED_RELICS_FILE, [*self.qualified_relics, relic_info])
         self.qualified_relics.append(relic_info)
-
-        # 持久化保存
-        self._save_qualified_relics()
-
-        # 添加到UI
         self._add_qualified_relic_ui(relic_info)
 
     def _add_qualified_relic_ui(self, relic_info: dict):
@@ -973,7 +978,7 @@ class PageShop(QWidget):
         # 词条列表
         affixes = relic_info.get("affixes", [])
         for affix_info in affixes:
-            affix_text = affix_info.get("text", "")
+            affix_text = affix_info.get("cleaned_text") or affix_info.get("text", "")
             is_positive = affix_info.get("is_positive", True)
             color = "#4CAF50" if is_positive else "#F44336"
 
@@ -987,10 +992,16 @@ class PageShop(QWidget):
 
     def _update_stats(self):
         """更新统计显示"""
-        self.stat_value_labels["total_purchased"].setText(str(self.stats["total_purchased"]))
+        purchased = str(self.stats["total_purchased"])
+        if self.stats.get('purchase_pending'):
+            purchased = f'{purchased} + 待核实' if self.stats['total_purchased'] else '待核实'
+        self.stat_value_labels["total_purchased"].setText(purchased)
         self.stat_value_labels["qualified"].setText(str(self.stats["qualified"]))
         self.stat_value_labels["unqualified"].setText(str(self.stats["unqualified"]))
-        self.stat_value_labels["sold"].setText(str(self.stats["sold"]))
+        sold = str(self.stats["sold"])
+        if self.stats.get('pending_sale'):
+            sold += f" (待核实 {self.stats['pending_sale']})"
+        self.stat_value_labels["sold"].setText(sold)
 
     def _update_stats_from_signal(self, stats: dict):
         """从信号更新统计"""
@@ -1008,26 +1019,24 @@ class PageShop(QWidget):
                 return []
         return []
 
+    @writes_data
     def _save_qualified_relics(self):
-        """保存合格遗物到文件"""
-        try:
-            os.makedirs(os.path.dirname(QUALIFIED_RELICS_FILE), exist_ok=True)
-            with open(QUALIFIED_RELICS_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.qualified_relics, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            print(f"保存合格遗物失败: {e}")
+        write_json(QUALIFIED_RELICS_FILE, self.qualified_relics)
 
     def _load_qualified_relics_ui(self):
         """加载合格遗物到UI"""
         for relic_info in self.qualified_relics:
             self._add_qualified_relic_ui(relic_info)
 
+    @writes_data
     def _clear_qualified_relics(self):
         """清空合格遗物记录"""
+        if self.shop_thread is not None:
+            return
         msg_box = MessageBox("确认清空", "确定要清空所有合格遗物记录吗？", self)
-        if msg_box.exec():
+        if msg_box.exec() == MessageBox.Accepted and self.shop_thread is None:
+            write_json(QUALIFIED_RELICS_FILE, [])
             self.qualified_relics.clear()
-            self._save_qualified_relics()
 
             # 清空UI
             while self.qualified_relics_layout.count() > 1:  # 保留stretch

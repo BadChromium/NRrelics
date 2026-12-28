@@ -7,12 +7,13 @@ import cv2
 import numpy as np
 import pygetwindow as gw
 import win32gui
-import win32con
+import win32process
 import os
 from PIL import ImageGrab
 from typing import Tuple, Optional
 from datetime import datetime
 from core.utils import log_debug
+from core.repository_navigation import NavigationError, RepositoryNavigator, RepositoryScreen
 
 
 class AutomationController:
@@ -21,7 +22,8 @@ class AutomationController:
     @staticmethod
     def press_key(key: str, duration: float = 0.1):
         """按下按键"""
-        pydirectinput.press(key)
+        if not pydirectinput.press(key):
+            raise NavigationError(f"无法确认导航按键 {key} 是否送达，已停止，不会重发")
         time.sleep(duration)
 
     @staticmethod
@@ -49,20 +51,21 @@ class RepositoryFilter:
     BASE_WIDTH = 1920
     BASE_HEIGHT = 1080
 
-    # 基准坐标（1080p）
-    RITUAL_REGION = (130, 30, 280, 90)  # 遗物仪式区域
-    SELL_REGION = (580, 130, 640, 160)  # 卖出区域
-    FILTER_REGION = (50, 850, 250, 960)  # 筛选勾选区域
-    FILTER_TITLE_REGION = (180, 55, 240, 99)  # 筛选标题区域（用于验证是否在筛选界面）
-    AFFIX_REGION = (1105, 800, 1805, 1000)  # 词条识别区域 (x1, y1, x2, y2)
-    COUNT_REGION = (1620, 730, 1675, 760)  # 遗物数量显示区域
-    FIRST_RELIC_POS = (975, 255)  # 第一个遗物的位置（用于移动光标）
-
-    # 勾选框基准坐标（基于1920x1080）
-    # "遗物"勾选框
-    NORMAL_CHECKBOX = (70, 865, 95, 890)
-    # "深层的遗物"勾选框
-    DEEPNIGHT_CHECKBOX = (70, 915, 95, 940)
+    # 筛选和导航与截图识别共用一组基准坐标。
+    RITUAL_REGION = RepositoryScreen.RITUAL_REGION
+    SELL_REGION = RepositoryScreen.SELL_REGION
+    FILTER_REGION = (50, 850, 250, 960)
+    FILTER_TITLE_REGION = RepositoryScreen.FILTER_TITLE_REGION
+    AFFIX_REGION = (1105, 800, 1805, 1000)
+    COUNT_REGION = RepositoryScreen.COUNT_REGION
+    FIRST_RELIC_POS = (975, 255)
+    NORMAL_CHECKBOX = RepositoryScreen.NORMAL_CHECKBOX
+    DEEPNIGHT_CHECKBOX = RepositoryScreen.DEEPNIGHT_CHECKBOX
+    GAME_CLASS = 'ELDEN RING NIGHTREIGN'
+    _binding = None
+    started_game = False
+    _expected_game = None
+    filtered_count = 0
 
     # 六行单行ROI区域配置（用于单行OCR识别）
     # X轴范围
@@ -113,23 +116,95 @@ class RepositoryFilter:
         self.game_window = self._find_game_window()
         self.scale_x, self.scale_y = self._calculate_scale_factors()
 
-    def _find_game_window(self) -> Optional[gw.Win32Window]:
-        """
-        查找包含NIGHTREIGN的游戏窗口（仅用于获取窗口位置）
-
-        Returns:
-            游戏窗口对象，如果未找到则返回None
-        """
+    def _find_game_window(self, *, strict=False) -> Optional[gw.Win32Window]:
+        """不要把标题中含游戏名的文件夹或浏览器识别为游戏。"""
         try:
-            windows = gw.getAllWindows()
-            for window in windows:
-                if 'NIGHTREIGN' in window.title.upper():
-                    return window
+            matches = []
+            for window in gw.getAllWindows():
+                if ('NIGHTREIGN' in window.title.upper() and
+                        win32gui.GetClassName(window._hWnd) == self.GAME_CLASS):
+                    matches.append(window)
+            if len(matches) == 1:
+                return matches[0]
+            if strict and matches:
+                raise NavigationError('找到多个游戏窗口，已停止')
+        except Exception as exc:
+            if strict:
+                raise
+            log_debug(f"[警告] 查找游戏窗口失败: {exc}")
+        return None
 
-            return None
-        except Exception as e:
-            log_debug(f"[警告] 查找游戏窗口失败: {e}")
-            return None
+    def prepare_window(self, cancelled, log):
+        from core.game_start import locate_game
+        if self._binding:
+            raise NavigationError('上一轮窗口尚未释放，不能重新启动')
+        self._expected_game = None
+        self._expected_game = locate_game(self, cancelled, log)
+        self.scale_x, self.scale_y = self._calculate_scale_factors()
+
+    @staticmethod
+    def valid_client_rect(rect):
+        return bool(rect and rect[2] >= 1280 and rect[3] >= 720
+                    and abs(rect[2] * 9 - rect[3] * 16) <= 16)
+
+    def bind_game(self, cancelled, log):
+        """固定本次会话的窗口、进程和客户区。绝不强行切换前台窗口。"""
+        rect = self._get_client_rect_screen_coords()
+        if not self.valid_client_rect(rect):
+            raise NavigationError('游戏客户区无效，请使用 16:9 窗口或无边框窗口')
+        hwnd = self.game_window._hWnd
+        pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+        if self._expected_game and self._expected_game != (hwnd, pid):
+            raise NavigationError('准备期间游戏窗口或进程已改变')
+        self._binding = hwnd, pid, rect
+        self._cancelled = cancelled
+        self._log = log
+        self.filtered_count = 0
+        try:
+            self.check_active()
+        except Exception:
+            self.release_game()
+            raise
+
+    def release_game(self):
+        self.started_game = False
+        self._binding = self._cancelled = self._log = self._expected_game = None
+        self.filtered_count = 0
+
+    def check_active(self):
+        """截图前后及每次输入前检查；窗口移动、失焦、最小化或用户停止都要中止。"""
+        if not self._binding or self._cancelled():
+            raise NavigationError('游戏操作已停止')
+        hwnd, pid, rect = self._binding
+        if (self.game_window._hWnd != hwnd or not win32gui.IsWindow(hwnd)
+                or win32gui.GetClassName(hwnd) != self.GAME_CLASS
+                or win32process.GetWindowThreadProcessId(hwnd)[1] != pid):
+            raise NavigationError('游戏窗口或进程已改变，已停止输入')
+        if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+            raise NavigationError('游戏窗口已隐藏或最小化，已停止输入')
+        if win32gui.GetForegroundWindow() != hwnd:
+            raise NavigationError('游戏失去焦点，已停止输入')
+        if self._get_client_rect_screen_coords() != rect:
+            raise NavigationError('游戏窗口位置或大小改变，已停止输入')
+        return rect
+
+    def move_pointer(self, point):
+        # 重开菜单后，系统鼠标可能还在目标位置，游戏焦点却已重置。
+        # 同坐标定位不会触发悬停，先在同一行/格内短移，绝不补发选择键。
+        _, _, width, _ = self.check_active()
+        if max(abs(a - b) for a, b in zip(win32gui.GetCursorPos(), point)) <= 3:
+            offset = point[0] + int(16 * width / self.BASE_WIDTH), point[1]
+            AutomationController.move_mouse(*offset)
+            self.assert_pointer(offset)
+        self.check_active()
+        AutomationController.move_mouse(*point)
+
+    def assert_pointer(self, point):
+        self.check_active()
+        pos = win32gui.GetCursorPos()
+        if (max(abs(a - b) for a, b in zip(pos, point)) > 3
+                or win32gui.WindowFromPoint(pos) != self._binding[0]):
+            raise NavigationError('鼠标未到达游戏内目标或被其他窗口遮挡，已停止输入')
 
     def _calculate_scale_factors(self) -> Tuple[float, float]:
         """计算当前分辨率相对于基准分辨率的缩放因子（动态检测窗口客户区分辨率）"""
@@ -171,7 +246,7 @@ class RepositoryFilter:
         # Tolerate one pixel of rounding in the reported client height.
         if abs(width * 9 - height * 16) > 16:
             log(f"游戏实际分辨率为 {width}x{height}，不是 16:9，已停止。"
-                "建议设为 1920x1080 或 1280x720 窗口化。", "ERROR")
+                "建议使用 3840x2160、1920x1080 或 1280x720 窗口或无边框窗口。", "ERROR")
             return False
 
         log(f"游戏实际分辨率：{width}x{height}（16:9）", "INFO")
@@ -198,8 +273,8 @@ class RepositoryFilter:
             return None
 
         try:
-            # 通过窗口标题查找窗口句柄
-            hwnd = win32gui.FindWindow(None, self.game_window.title)
+            # 按句柄读取，不能因同名窗口把一次会话重定向到别处。
+            hwnd = self.game_window._hWnd
             if not hwnd:
                 log_debug("[警告] 无法获取窗口句柄")
                 return None
@@ -229,7 +304,7 @@ class RepositoryFilter:
             BGR格式的numpy数组，如果失败则返回None
         """
         try:
-            client_coords = self._get_client_rect_screen_coords()
+            client_coords = self.check_active() if self._binding else self._get_client_rect_screen_coords()
             if not client_coords:
                 log_debug("[错误] 无法获取游戏客户区，已取消截图")
                 return None
@@ -243,7 +318,12 @@ class RepositoryFilter:
                 log_debug(f"[错误] 游戏截图尺寸异常: {screenshot.size}，预期 {(width, height)}")
                 return None
 
-            return cv2.cvtColor(np.array(screenshot), cv2.COLOR_RGB2BGR)
+            image = cv2.cvtColor(np.asarray(screenshot), cv2.COLOR_RGB2BGR)
+            if self._binding:
+                self.check_active()
+            return image
+        except NavigationError:
+            raise
         except Exception as e:
             log_debug(f"[错误] 截图失败: {e}")
             return None
@@ -287,19 +367,18 @@ class RepositoryFilter:
             return (empty, None) if with_screen else empty
 
         line_images = self.extract_line_rois(window_image)
-
-        # ===== OCR 自动采集调试代码：返回与六行 ROI 同一次拍摄的完整截图 =====
         return (line_images, window_image) if with_screen else line_images
-        # ===== OCR 自动采集调试代码结束 =====
 
-    def extract_line_rois(self, window_image: np.ndarray) -> list:
-        """从已有的游戏截图裁出六行 OCR 区域，不再截屏。"""
-        line_images = []
-        for y_start, y_end in self.LINE_ROI_COORDS:
-            region = (self.LINE_ROI_X_START, y_start, self.LINE_ROI_X_END, y_end)
-            x1, y1, x2, y2 = self._scale_region(region)
-            line_images.append(window_image[y1:y2, x1:x2])
-        return line_images
+    @classmethod
+    def extract_line_rois(cls, frame: np.ndarray) -> list:
+        """在状态检测使用的同一帧上按实际像素裁剪，不复用桌面或上次窗口的比例。"""
+        h, w = frame.shape[:2]
+        if not w or not h or abs(w * 9 - h * 16) > 16:
+            raise ValueError("遗物截图不是有效的 16:9 客户区")
+        sx, sy = w / cls.BASE_WIDTH, h / cls.BASE_HEIGHT
+        left, right = int(cls.LINE_ROI_X_START * sx), int(cls.LINE_ROI_X_END * sx)
+        return [frame[int(top * sy):int(bottom * sy), left:right]
+                for top, bottom in cls.LINE_ROI_COORDS]
 
     def _save_debug_image(self, image: np.ndarray, name: str):
         """保存调试图像"""
@@ -309,239 +388,42 @@ class RepositoryFilter:
         cv2.imwrite(filepath, image)
         log_debug(f"  [调试] 保存图像: {filepath}")
 
+    def read_screen(self, image=None):
+        relative_check = (self._is_checkbox_checked
+                          if self.settings.get("experimental_relative_brightness", False) else None)
+        return RepositoryScreen(self._capture_game_window() if image is None else image,
+                                self.ocr_engine, relative_check)
+
     def verify_ritual_interface(self) -> bool:
-        """
-        验证是否在遗物仪式界面
-
-        Returns:
-            True: 在遗物仪式界面
-            False: 不在遗物仪式界面
-        """
-        if self.ocr_engine is None:
-            log_debug("[警告] OCR引擎未初始化，无法验证界面")
+        try:
+            return self.read_screen().menu() in RepositoryScreen.HEROES | {'卖出'}
+        except NavigationError:
             return False
 
-        # 截取左上角区域
-        image = self._capture_region(self.RITUAL_REGION)
-
-        # 保存调试图片
-        self._save_debug_image(image, "ritual_region")
-
-        # OCR识别（不进行纠错）
-        result = self.ocr_engine.recognize_raw(image)
-        if not result['success']:
+    def verify_sell_interface(self, image=None) -> bool:
+        try:
+            return self.read_screen(image).menu() == '卖出'
+        except NavigationError:
             return False
-
-        # 检查是否包含"遗物仪式"
-        text = ''.join(result['entries'])
-        return '遗物仪式' in text or '遗物' in text
 
     def detect_relic_count(self) -> int:
-        """
-        检测筛选后的遗物数量
-
-        Returns:
-            int: 检测到的遗物数量，失败返回 0
-        """
-        if self.ocr_engine is None:
-            log_debug("[警告] OCR引擎未初始化，无法检测遗物数量")
-            return 0
-
-        # 截取数量显示区域
-        image = self._capture_region(self.COUNT_REGION)
-
-        # 保存调试图片
-        self._save_debug_image(image, "count_region")
-
-        # OCR识别（单行数字）
-        result = self.ocr_engine.recognize_raw(image)
-        if not result['success']:
-            log_debug("[警告] 遗物数量识别失败")
-            return 0
-
-        # 提取数字
-        text = ''.join(result['entries']).strip()
-        log_debug(f"[调试] 识别到的文本: '{text}'")
-
-        # 尝试解析数字
         try:
-            # 移除非数字字符
-            import re
-            numbers = re.findall(r'\d+', text)
-            if numbers:
-                count = int(numbers[0])
-                log_debug(f"[信息] 检测到遗物数量: {count}")
-                return count
-            else:
-                log_debug("[警告] 未能从文本中提取数字")
-                return 0
-        except Exception as e:
-            log_debug(f"[错误] 解析遗物数量失败: {e}")
-            return 0
+            screen = self.read_screen()
+            if screen.menu() == '卖出' and screen.text(screen.AMOUNT) == '+0':
+                # 售出后的复核也调用本方法，只有启动时才和筛选数量比较。
+                return screen.count()
+        except NavigationError:
+            pass
+        return 0
 
-    def verify_sell_interface(self, window_image=None) -> bool:
-        """
-        验证是否在卖出界面
-
-        Returns:
-            True: 在卖出界面
-            False: 不在卖出界面
-        """
-        if self.ocr_engine is None:
-            log_debug("[警告] OCR引擎未初始化，无法验证界面")
-            return False
-
-        # 截取卖出区域
-        if window_image is None:
-            image = self._capture_region(self.SELL_REGION)
-        else:
-            x1, y1, x2, y2 = self._scale_region(self.SELL_REGION)
-            image = window_image[y1:y2, x1:x2]
-
-        # 保存调试图片
-        self._save_debug_image(image, "sell_region")
-
-        # OCR识别（不进行纠错）
-        result = self.ocr_engine.recognize_raw(image)
-        if not result['success']:
-            return False
-
-        # 检查是否包含"卖出"
-        text = ''.join(result['entries'])
-        return '卖出' in text
-
-    def navigate_to_sell_interface(self, max_attempts: int = 10) -> bool:
-        """
-        导航到卖出界面（按F2切换）
-
-        Args:
-            max_attempts: 最大尝试次数
-
-        Returns:
-            True: 成功导航到卖出界面
-            False: 导航失败
-        """
-        for attempt in range(max_attempts):
-            if self.verify_sell_interface():
-                return True
-
-            AutomationController.press_key('f2', duration=0.5)
-            time.sleep(0.3)
-
-        return False
-
-    def enter_filter_interface(self) -> bool:
-        """
-        进入筛选界面（按4）
-
-        Returns:
-            True: 成功进入筛选界面
-            False: 进入失败
-        """
-        AutomationController.press_key('4', duration=0.3)
-        time.sleep(0.5)
-        return True
-
-    def verify_filter_interface(self, max_retry: int = 2) -> bool:
-        """
-        验证是否在筛选界面（而不是排序界面）
-
-        按4后可能进入排序界面而不是筛选界面，需要通过OCR检测标题区域是否有"筛选"字样
-        如果不是筛选界面，按F1切换到筛选界面
-
-        Args:
-            max_retry: 最大重试次数
-
-        Returns:
-            True: 在筛选界面
-            False: 验证失败
-        """
-        if self.ocr_engine is None:
-            log_debug("[警告] OCR引擎未初始化，无法验证筛选界面")
-            return False
-
-        for retry in range(max_retry):
-            # 截取筛选标题区域
-            image = self._capture_region(self.FILTER_TITLE_REGION)
-            self._save_debug_image(image, "filter_title_region")
-
-            # OCR识别
-            result = self.ocr_engine.recognize_raw(image)
-            if result['success']:
-                text = ''.join(result['entries'])
-                log_debug(f"[调试] 筛选标题区域识别到: '{text}'")
-
-                # 检查是否包含"筛选"
-                if '筛选' in text:
-                    log_debug("[信息] 已确认在筛选界面")
-                    return True
-
-            # 不在筛选界面，按F1切换
-            log_debug(f"[警告] 未检测到筛选界面，按F1切换 (尝试 {retry + 1}/{max_retry})")
-            AutomationController.press_key('f1', duration=0.3)
-            time.sleep(0.5)
-
-        log_debug("[错误] 无法进入筛选界面")
-        return False
-
-    def reset_filter(self) -> bool:
-        """
-        重置筛选（按1）
-
-        Returns:
-            True: 成功重置筛选
-            False: 重置失败
-        """
-        AutomationController.press_key('1', duration=0.3)
-        return True
-
-    def detect_checkbox_state(self) -> Tuple[bool, bool]:
-        """
-        检测左下角筛选区域的勾选状态（使用精确区域匹配）
-
-        Returns:
-            (normal_checked, deepnight_checked)
-            - normal_checked: "遗物"是否打勾
-            - deepnight_checked: "深层的遗物"是否打勾
-        """
-        # 检测"遗物"勾选框
-        normal_region = self._scale_region(self.NORMAL_CHECKBOX)
-        normal_image = self._capture_single_region(normal_region)
-        self._save_debug_image(normal_image, "normal_checkbox")
-        normal_checked = self._is_checkbox_checked(normal_image)
-
-        # 检测"深层的遗物"勾选框
-        deepnight_region = self._scale_region(self.DEEPNIGHT_CHECKBOX)
-        deepnight_image = self._capture_single_region(deepnight_region)
-        self._save_debug_image(deepnight_image, "deepnight_checkbox")
-        deepnight_checked = self._is_checkbox_checked(deepnight_image)
-
-        log_debug(f"[调试] 勾选框状态: 遗物={normal_checked}, 深层的遗物={deepnight_checked}")
-
-        return normal_checked, deepnight_checked
-
-    def _capture_single_region(self, region: Tuple[int, int, int, int]) -> np.ndarray:
-        """
-        截取指定区域的图像（接受已缩放的区域，从游戏窗口中切割）
-
-        Args:
-            region: 已缩放的区域坐标 (x1, y1, x2, y2)
-
-        Returns:
-            BGR格式的numpy数组
-        """
-        # 先截取整个游戏窗口
-        window_image = self._capture_game_window()
-        if window_image is None:
-            # 如果截取失败，返回空图像
-            return np.zeros((100, 100, 3), dtype=np.uint8)
-
-        x1, y1, x2, y2 = region
-
-        # 从窗口图像中切割ROI（使用numpy数组切片）
-        roi = window_image[y1:y2, x1:x2]
-
-        return roi
+    def detect_checkbox_state(self) -> Tuple[Optional[bool], Optional[bool]]:
+        try:
+            screen = self.read_screen()
+            if screen.menu() == '筛选':
+                return screen.checkboxes()
+        except NavigationError:
+            pass
+        return None, None
 
     def _is_checkbox_checked(self, checkbox_region: np.ndarray) -> bool:
         """
@@ -599,170 +481,74 @@ class RepositoryFilter:
 
         return is_checked
 
-    def click_checkbox(self, is_normal: bool):
-        """
-        点击勾选框（使用精确坐标）
+    def wait_for_evidence(self, read, message, *, timeout=5, agrees=None):
+        """等待两次独立采集的结果一致。只读重试，期间不发送任何按键。"""
+        deadline = time.monotonic() + timeout
+        previous = frame = None
+        for _ in range(int(timeout * 10)):
+            self.check_active()
+            screen = self.read_screen()
+            value = read(screen)
+            self.check_active()
+            if time.monotonic() >= deadline:
+                break
+            if (value is not None and previous is not None
+                    and not np.shares_memory(screen.frame, frame)
+                    and (agrees(previous, value) if agrees else previous == value)):
+                return value
+            previous, frame = value, screen.frame
+            time.sleep(0.1)
+        raise NavigationError(message)
 
-        Args:
-            is_normal: True表示点击"遗物"，False表示点击"深层的遗物"
-        """
-        # 获取精确的勾选框坐标并缩放
-        if is_normal:
-            region = self._scale_region(self.NORMAL_CHECKBOX)
-            checkbox_name = "遗物"
-        else:
-            region = self._scale_region(self.DEEPNIGHT_CHECKBOX)
-            checkbox_name = "深层的遗物"
+    def sale_receipt(self, count, amount, *, confirm=False, expected=None):
+        def read(screen):
+            value = screen.sale_summary(count, amount, confirm)
+            return value if expected is None or value == expected else None
 
-        # 计算中心点（相对于游戏内容）
-        x1, y1, x2, y2 = region
-        click_x = (x1 + x2) // 2
-        click_y = (y1 + y2) // 2
+        stage = '确认框' if confirm else ('待售清单' if amount else '结算结果')
+        return self.wait_for_evidence(read, f'无法核对{stage}的金额和库存，已停止，请检查游戏画面')
 
-        # 窗口化模式：使用客户区坐标转换为屏幕坐标
-        if self.game_window:
-            client_coords = self._get_client_rect_screen_coords()
-            if client_coords:
-                client_left, client_top, _, _ = client_coords
-                click_x += client_left
-                click_y += client_top
-                log_debug(f"[调试] 客户区偏移: left={client_left}, top={client_top}")
-            else:
-                # 回退到使用窗口坐标
-                click_x += self.game_window.left
-                click_y += self.game_window.top
-                log_debug(f"[调试] 窗口偏移: left={self.game_window.left}, top={self.game_window.top}")
-
-        log_debug(f"[调试] 点击 {checkbox_name} 勾选框: 屏幕坐标=({click_x}, {click_y})")
-
-        AutomationController.click(click_x, click_y)
-        time.sleep(0.5)
-
-    def adjust_filter_mode(self, mode: str) -> bool:
-        """
-        调整筛选模式
-
-        Args:
-            mode: "normal" 或 "deepnight"
-
-        Returns:
-            True: 调整成功
-            False: 调整失败
-        """
-        log_debug(f"\n[筛选模式] {mode}")
-
-        if mode == "normal":
-            # 普通模式：遗物打勾，深层的遗物不打勾
-            target_normal = True
-            target_deepnight = False
-        elif mode == "deepnight":
-            # 深夜模式：遗物不打勾，深层的遗物打勾
-            target_normal = False
-            target_deepnight = True
-        else:
+    def verify_first_card(self, image, cursor_box) -> bool:
+        """清理前在第一帧同时确认卖出页、无待售、筛选数量和首格。"""
+        if not cursor_box or not self.filtered_count:
             return False
+        screen = self.read_screen(image)
+        x, y, w, h = cursor_box
+        height, width = image.shape[:2]
+        return (abs((x + w / 2) * self.BASE_WIDTH / width - self.FIRST_RELIC_POS[0]) < 10
+                and abs((y + h / 2) * self.BASE_HEIGHT / height - self.FIRST_RELIC_POS[1]) < 10
+                and screen.menu() == '卖出' and screen.text(screen.AMOUNT) == '+0'
+                and screen.count() == self.filtered_count)
 
-        # 调整遗物勾选状态
-        normal_checked, deepnight_checked = self.detect_checkbox_state()
+    def wait_for_title(self) -> bool:
+        RepositoryNavigator(self, AutomationController, self._log).wait_for_title()
+        self.check_active()
+        return True
 
-        if normal_checked != target_normal:
-            self.click_checkbox(is_normal=True)
+    def continue_offline(self):
+        RepositoryNavigator(self, AutomationController, self._log).continue_offline()
+        self.check_active()
 
-        # 调整深层的遗物勾选状态
-        if deepnight_checked != target_deepnight:
-            self.click_checkbox(is_normal=False)
+    def navigate_to_merchant(self) -> bool:
+        self.check_active()
+        RepositoryNavigator(self, AutomationController, self._log).open_merchant()
+        self.check_active()
+        return True
 
-        # 验证调整结果
-        normal_checked, deepnight_checked = self.detect_checkbox_state()
-        success = (normal_checked == target_normal and deepnight_checked == target_deepnight)
+    def find_products(self):
+        RepositoryNavigator(self, AutomationController, self._log).find_products()
 
-        if success:
-            log_debug("[结果] 筛选成功")
-        else:
-            log_debug("[结果] 筛选失败")
+    def merchant_balance(self):
+        return RepositoryNavigator(self, AutomationController, self._log).merchant_balance()
 
-        return success
-
-    def exit_filter_interface(self):
-        """退出筛选界面（按q）"""
-        AutomationController.press_key('q', duration=0.3)
-        time.sleep(0.3)
-
-    def move_to_first_relic(self):
-        """
-        将光标移动到第一个遗物位置
-
-        在筛选完成后调用，确保光标在第一个遗物上，以便后续的状态检测
-        """
-        # 缩放坐标
-        base_x, base_y = self.FIRST_RELIC_POS
-        scaled_x = int(base_x * self.scale_x)
-        scaled_y = int(base_y * self.scale_y)
-
-        # 计算屏幕坐标（加上窗口偏移）
-        try:
-            # 尝试使用客户区坐标
-            client_left, client_top, _, _ = self._get_client_rect_screen_coords()
-            screen_x = client_left + scaled_x
-            screen_y = client_top + scaled_y
-        except Exception:
-            # 回退到使用窗口坐标
-            if self.game_window:
-                screen_x = self.game_window.left + scaled_x
-                screen_y = self.game_window.top + scaled_y
-            else:
-                log_debug("[错误] 无法获取游戏窗口位置")
-                return
-
-        log_debug(f"[信息] 移动光标到第一个遗物位置: 屏幕坐标=({screen_x}, {screen_y})")
-        AutomationController.move_mouse(screen_x, screen_y)
-        time.sleep(0.3)
+    def assert_product(self, product):
+        return RepositoryNavigator(self, AutomationController, self._log).assert_product(product)
 
     def apply_filter(self, mode: str) -> bool:
-        """
-        完整的筛选流程
-
-        Args:
-            mode: "normal" 或 "deepnight"
-
-        Returns:
-            True: 筛选成功
-            False: 筛选失败
-        """
-        # 0. 刷新游戏窗口信息（确保位置和尺寸是最新的）
-        self.refresh_window_info()
-
-        # 1. 验证遗物仪式界面
-        if not self.verify_ritual_interface():
-            return False
-
-        # 2. 验证或导航到卖出界面
-        if not self.verify_sell_interface():
-            if not self.navigate_to_sell_interface():
-                return False
-
-        # 3. 进入筛选界面
-        if not self.enter_filter_interface():
-            return False
-
-        # 3.5. 验证筛选界面（确保不是排序界面）
-        if not self.verify_filter_interface():
-            return False
-
-        # 4. 重置筛选
-        if not self.reset_filter():
-            return False
-
-        # 5. 调整筛选模式
-        if not self.adjust_filter_mode(mode):
-            self.exit_filter_interface()
-            return False
-
-        # 6. 退出筛选界面
-        self.exit_filter_interface()
-
-        # 7. 移动光标到第一个遗物
-        self.move_to_first_relic()
-
-        return True
+        """只在已绑定的游戏中导航和筛选。"""
+        self.check_active()
+        self.filtered_count = 0
+        screen = RepositoryNavigator(self, AutomationController, self._log).apply(mode)
+        self.filtered_count = screen.count()
+        return self.filtered_count > 0
 

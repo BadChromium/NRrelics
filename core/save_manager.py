@@ -3,11 +3,13 @@
 处理Steam用户识别、存档备份与恢复
 """
 
+import hashlib
 import os
 import re
 import shutil
 import tempfile
 from datetime import datetime
+from pathlib import Path
 from core.utils import get_user_data_path, log_debug
 
 try:
@@ -26,6 +28,8 @@ class SaveManager:
 
     # 备份目录
     BACKUP_DIR = get_user_data_path("data/save_backups")
+    SL_FILENAME = 'sl_auto_backup.sl2'
+
     @staticmethod
     def _temporary_path(directory: str) -> str:
         fd, path = tempfile.mkstemp(prefix=".nrrelic_backup_", dir=directory)
@@ -33,12 +37,16 @@ class SaveManager:
         return path
 
     def __init__(self, steam_path: str = ""):
-        configured_path = self._normalize_steam_path(steam_path)
-        self.steam_path = (configured_path if self.is_valid_steam_path(configured_path)
-                           else self.detect_steam_path())
+        self._sl_snapshot = None
+        self.steam_path = self.resolve_steam_path(steam_path)
         self.users = {}
         self._load_steam_users()
         os.makedirs(self.BACKUP_DIR, exist_ok=True)
+
+    @classmethod
+    def resolve_steam_path(cls, path: str) -> str:
+        path = cls._normalize_steam_path(path)
+        return path if cls.is_valid_steam_path(path) else cls.detect_steam_path()
 
     @staticmethod
     def _normalize_steam_path(path: str) -> str:
@@ -51,6 +59,12 @@ class SaveManager:
         path = os.path.normpath(os.path.expandvars(path))
         if os.path.basename(path).lower() == "steam.exe":
             path = os.path.dirname(path)
+        # SteamPath 常为全小写，显示磁盘上实际的目录名，不猜测各段大小写。
+        if os.path.isabs(path):
+            try:
+                return str(Path(path).resolve(strict=True))
+            except (OSError, RuntimeError, ValueError):
+                pass
         return path
 
     @classmethod
@@ -119,7 +133,8 @@ class SaveManager:
                         configuration_only_path = path
         return configuration_only_path
 
-    def _parse_vdf(self, content: str) -> dict:
+    @staticmethod
+    def parse_vdf(content: str) -> dict:
         """简易VDF解析器"""
         result = {}
         stack = [result]
@@ -169,7 +184,7 @@ class SaveManager:
             with open(vdf_path, 'r', encoding='utf-8', errors='ignore') as f:
                 content = f.read()
 
-            data = self._parse_vdf(content)
+            data = self.parse_vdf(content)
             users_data = data.get("users", {})
             for steam_id, info in users_data.items():
                 if isinstance(info, dict):
@@ -246,6 +261,8 @@ class SaveManager:
             backup_name = datetime.now().strftime("%Y%m%d_%H%M%S")
 
         backup_name = re.sub(r'[<>:"/\\|?*]', '_', backup_name)
+        if (backup_name + '.sl2').casefold() == self.SL_FILENAME:
+            return False, '此名称保留给商店自动回滚点，请使用其他名称'
         backup_dir = os.path.join(self.BACKUP_DIR, steam_id)
         os.makedirs(backup_dir, exist_ok=True)
 
@@ -266,27 +283,99 @@ class SaveManager:
             if temp_save and os.path.exists(temp_save):
                 os.remove(temp_save)
 
-    def restore_save(self, steam_id: str, backup_path: str) -> tuple:
-        """仅恢复游戏存档，不读取或修改遗物数据库。"""
-        if not os.path.exists(backup_path):
-            return False, "备份文件不存在"
+    @staticmethod
+    def _file_state(path):
+        info = os.stat(path)
+        if os.path.islink(path) or not os.path.isfile(path) or not info.st_size:
+            raise OSError('存档或备份不是非空的独立文件')
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+    @staticmethod
+    def _digest(path):
+        # 不按文件大小或时间戳猜测内容；启动时也只在内存中保存摘要。
+        digest = hashlib.sha256()
+        with open(path, 'rb') as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                digest.update(chunk)
+        return digest.digest()
+
+    def _checked_copy(self, source, directory, state, digest):
+        """返回已核对、可在同目录原子替换的临时文件。出错不留下半个存档。"""
+        temporary = self._temporary_path(directory)
+        try:
+            shutil.copy2(source, temporary)
+            with open(temporary, 'r+b') as stream:
+                os.fsync(stream.fileno())
+            if (self._file_state(temporary)[2:] != state[2:] or self._digest(temporary) != digest
+                    or self._file_state(source) != state or self._digest(source) != digest):
+                raise OSError('副本不完整或源文件正在更新，未替换目标')
+            return temporary
+        except BaseException:
+            if os.path.exists(temporary):
+                os.remove(temporary)
+            raise
+
+    def prepare_sl_backup(self, steam_id: str) -> str:
+        """只维护一个账号内的自动回滚点。内容未变则复用，手动备份与该槽分离。"""
+        self._sl_snapshot = None
+        if not re.fullmatch(r"[0-9]+", steam_id):
+            raise ValueError('无法确定存档所属账号')
+        source = self.get_save_path(steam_id)
+        directory = os.path.join(self.BACKUP_DIR, steam_id)
+        target = os.path.join(directory, self.SL_FILENAME)
+        os.makedirs(directory, exist_ok=True)
+        state = self._file_state(source)
+        digest = self._digest(source)
+        previous = self._file_state(target) if os.path.lexists(target) else None
+        if previous and os.path.samefile(target, source):
+            raise OSError('回滚点不能与当前存档共用文件')
+        if not previous or self._digest(target) != digest:
+            temporary = self._checked_copy(source, directory, state, digest)
+            try:
+                current = self._file_state(target) if os.path.lexists(target) else None
+                if current != previous or self._file_state(source) != state:
+                    raise OSError('存档或回滚点正在更新，未开始任务')
+                os.replace(temporary, target)
+            finally:
+                if os.path.exists(temporary):
+                    os.remove(temporary)
+        elif self._file_state(target) != previous or self._file_state(source) != state:
+            raise OSError('存档或回滚点正在更新，未开始任务')
+        self._sl_snapshot = (steam_id, target, self._file_state(target), digest)
+        return target
+
+    def restore_save(self, steam_id: str, backup_path: str, *, automatic=False) -> tuple:
+        """仅恢复存档。自动恢复只认本轮核对的回滚点，不再生成或覆盖 .bak。"""
         save_path = self.get_save_path(steam_id)
         save_dir = os.path.dirname(save_path)
-        temp_save = None
+        temp_save = temp_bak = None
         try:
+            source = self._file_state(backup_path)
+            digest = self._digest(backup_path)
+            if automatic and self._sl_snapshot != (steam_id, backup_path, source, digest):
+                raise OSError('回滚点不属于本轮任务或内容已更改')
+            original = self._file_state(save_path) if os.path.lexists(save_path) else None
+            if (automatic and not original) or (original and os.path.samefile(backup_path, save_path)):
+                raise OSError('无法核对独立的存档和回滚点')
             os.makedirs(save_dir, exist_ok=True)
-            temp_save = self._temporary_path(save_dir)
-            shutil.copy2(backup_path, temp_save)
-            if os.path.exists(save_path):
-                shutil.copy2(save_path, save_path + ".bak")
+            temp_save = self._checked_copy(backup_path, save_dir, source, digest)
+            if original and not automatic:
+                temp_bak = self._checked_copy(save_path, save_dir, original, self._digest(save_path))
+                os.replace(temp_bak, save_path + '.bak')
+                temp_bak = None
+            current = self._file_state(save_path) if os.path.lexists(save_path) else None
+            if current != original or self._file_state(backup_path) != source:
+                raise OSError('存档或备份正在更新，未执行恢复')
             os.replace(temp_save, save_path)
             temp_save = None
             return True, "存档恢复成功；如需更新遗物库存，请在遗物管理中点击刷新库存"
         except Exception as e:
             return False, f"恢复失败: {e}"
         finally:
-            if temp_save and os.path.exists(temp_save):
-                os.remove(temp_save)
+            for path in (temp_save, temp_bak):
+                if path and os.path.exists(path):
+                    os.remove(path)
+
 
     def rename_backup(self, old_path: str, new_name: str) -> tuple:
         """重命名备份"""
@@ -294,6 +383,8 @@ class SaveManager:
             return False, "备份文件不存在"
 
         new_name = re.sub(r'[<>:"/\\|?*]', '_', new_name)
+        if (new_name + '.sl2').casefold() == self.SL_FILENAME:
+            return False, '此名称保留给商店自动回滚点，请使用其他名称'
         new_path = os.path.join(os.path.dirname(old_path), f"{new_name}.sl2")
 
         if os.path.exists(new_path):
@@ -318,7 +409,5 @@ class SaveManager:
 
     def set_steam_path(self, steam_path: str):
         """设置Steam路径并重新加载用户"""
-        configured_path = self._normalize_steam_path(steam_path)
-        self.steam_path = (configured_path if self.is_valid_steam_path(configured_path)
-                           else self.detect_steam_path())
+        self.steam_path = self.resolve_steam_path(steam_path)
         self._load_steam_users()

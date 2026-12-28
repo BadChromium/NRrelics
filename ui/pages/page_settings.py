@@ -2,15 +2,18 @@
 
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                QLineEdit, QCheckBox, QGroupBox, QPushButton, QFileDialog,
-                               QScrollArea, QSpinBox, QComboBox)
+                               QScrollArea, QSpinBox, QComboBox, QMessageBox)
 from PySide6.QtCore import Signal, Qt
 from PySide6.QtGui import QFont
 from qfluentwidgets import (CardWidget, SwitchButton, LineEdit,
                            PrimaryPushButton, PushButton, InfoBar, InfoBarPosition)
-import json
 import os
-import shutil
 from datetime import datetime
+from core.game_start import detect_game, executable
+from core.repository_navigation import NavigationError
+from core.save_manager import SaveManager
+from core.utils.storage import write_json
+from ui.task_guard import load_settings_file, write_failed
 from core.utils import get_user_data_path, get_resource_path
 from core.relic_scoring import normalize_scoring
 
@@ -96,6 +99,10 @@ class SettingsPage(QWidget):
         preset_layout = QHBoxLayout()
         preset_label = QLabel("预设配置管理:")
         preset_label.setFixedWidth(150)
+        self.preset_target_combo = QComboBox()
+        self.preset_target_combo.setMinimumWidth(150)
+        self.split_presets_btn = PushButton("拆分预设")
+        self.split_presets_btn.clicked.connect(self._ask_split_presets)
         self.export_btn = PushButton("导出预设")
         self.export_btn.setFixedWidth(120)
         self.export_btn.clicked.connect(self._export_presets)
@@ -103,16 +110,20 @@ class SettingsPage(QWidget):
         self.import_btn.setFixedWidth(120)
         self.import_btn.clicked.connect(self._import_presets)
         preset_layout.addWidget(preset_label)
+        preset_layout.addWidget(self.preset_target_combo)
+        preset_layout.addWidget(self.split_presets_btn)
         preset_layout.addWidget(self.export_btn)
         preset_layout.addWidget(self.import_btn)
         preset_layout.addStretch()
         card_layout.addLayout(preset_layout)
 
         # 说明文本
-        preset_desc = QLabel("导出/导入所有预设配置（导入会覆盖当前配置）")
-        preset_desc.setFont(QFont("Segoe UI", 8))
-        preset_desc.setStyleSheet("color: gray;")
-        card_layout.addWidget(preset_desc)
+        self.preset_desc = QLabel()
+        self.preset_desc.setWordWrap(True)
+        self.preset_desc.setFont(QFont("Segoe UI", 8))
+        self.preset_desc.setStyleSheet("color: gray;")
+        card_layout.addWidget(self.preset_desc)
+        self.set_separate_presets(True)
 
         # Steam安装目录
         steam_layout = QHBoxLayout()
@@ -121,7 +132,7 @@ class SettingsPage(QWidget):
         self.steam_path_input = LineEdit()
         self.steam_path_input.setText(self.settings.get("steam_path", ""))
         self.steam_path_input.setPlaceholderText("留空自动检测 Steam 安装目录")
-        self.steam_path_input.textChanged.connect(self._auto_save_settings)
+        self.steam_path_input.editingFinished.connect(self._finish_steam_path)
         steam_layout.addWidget(steam_label)
         steam_layout.addWidget(self.steam_path_input)
 
@@ -131,31 +142,78 @@ class SettingsPage(QWidget):
         steam_layout.addWidget(self.steam_browse_btn)
         card_layout.addLayout(steam_layout)
 
-        steam_desc = QLabel("用于读取Steam用户信息；留空时从注册表和各磁盘自动检测")
+        steam_desc = QLabel("用于读取 Steam 用户和查找游戏库。留空时自动检测 Steam 安装目录。")
         steam_desc.setFont(QFont("Segoe UI", 8))
         steam_desc.setStyleSheet("color: gray;")
         card_layout.addWidget(steam_desc)
 
+        launch_layout = QHBoxLayout()
+        launch_label = QLabel("游戏程序:")
+        launch_label.setFixedWidth(150)
+        launch_layout.addWidget(launch_label)
+        self.game_path_input = LineEdit()
+        self.game_path_input.setReadOnly(True)
+        self.game_path_input.setPlaceholderText("未找到唯一安装，请选择本机 nightreign.exe")
+        self._show_game_path(self.settings.get('game_executable', ''))
+        launch_layout.addWidget(self.game_path_input, 1)
+        self.game_detect_btn = PushButton("自动检测")
+        self.game_detect_btn.clicked.connect(self._detect_game)
+        launch_layout.addWidget(self.game_detect_btn)
+        self.game_browse_btn = PushButton("选择游戏")
+        self.game_browse_btn.clicked.connect(self._browse_game)
+        launch_layout.addWidget(self.game_browse_btn)
+        card_layout.addLayout(launch_layout)
+        hint = QLabel("开始清理或购买时会切到已运行的游戏；未运行则直接启动游戏，确认脱机模式后继续最近的存档。"
+                      "仅支持前台操作，请保持游戏无遮挡。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: gray;")
+        card_layout.addWidget(hint)
         return card
+
+    def _show_game_path(self, path):
+        self.game_path_input.setText(str(path or ''))
+        self.game_path_input.setToolTip(self.game_path_input.text())
+        self.game_path_input.setCursorPosition(0)
+
+    def _detect_game(self):
+        path = detect_game(self.steam_path_input.text())
+        if not path:
+            InfoBar.warning('未找到唯一安装', '请检查 Steam 目录，或手动选择 nightreign.exe。', parent=self)
+            return
+        self._show_game_path(path)
+        self._auto_save_settings()
+
+    def _browse_game(self):
+        selected, _ = QFileDialog.getOpenFileName(self, '选择游戏', self.game_path_input.text(),
+                                                   'NIGHTREIGN (nightreign.exe)')
+        if not selected:
+            return
+        try:
+            path = executable(selected)
+        except (OSError, NavigationError) as exc:
+            InfoBar.error('游戏路径无效', str(exc), parent=self)
+            return
+        self._show_game_path(path)
+        self._auto_save_settings()
 
     def _create_scoring_settings(self) -> CardWidget:
         card = CardWidget()
         layout = QVBoxLayout(card)
         layout.setContentsMargins(20, 20, 20, 20)
         layout.setSpacing(12)
-        title = QLabel("综合评分")
+        title = QLabel("配装评分")
         title.setStyleSheet("font-size: 16pt; font-weight: bold;")
         layout.addWidget(title)
 
         enabled_row = QHBoxLayout()
-        enabled_row.addWidget(QLabel("启用综合评分"))
+        enabled_row.addWidget(QLabel("在预设卡片上显示配装等级"))
         self.scoring_switch = SwitchButton()
         self.scoring_switch.setChecked(self.scoring_config["enabled"])
         self.scoring_switch.checkedChanged.connect(self._auto_save_settings)
         enabled_row.addWidget(self.scoring_switch)
         enabled_row.addStretch()
         layout.addLayout(enabled_row)
-        layout.addWidget(QLabel("与商店、仓库各自的双有效／三有效门槛同时生效；达到备选线的遗物也会保留。"))
+        layout.addWidget(QLabel("配装分数不改变自动筛选。商店、仓库按原生正面词条数、必须组与黑名单例外判定。"))
 
         self.score_inputs = {}
         positive_labels = (("positive", "core", "重要"),
@@ -164,18 +222,15 @@ class SettingsPage(QWidget):
         negative_labels = (("negative", "unacceptable", "不可接受"),
                            ("negative", "harmful", "很伤"),
                            ("negative", "negligible", "几乎无负面"))
-        threshold_labels = ((None, "keep_min", "保留线"),
-                            (None, "backup_min", "备选线"))
         for mode, display in (("normal", "普通遗物"), ("deepnight", "深夜遗物")):
             layout.addWidget(QLabel(display))
-            labels = positive_labels + (negative_labels if mode == "deepnight" else ()) + threshold_labels
+            labels = positive_labels + (negative_labels if mode == "deepnight" else ())
             for sign, key, label in labels:
                 row = QHBoxLayout()
                 row.addWidget(QLabel(label))
                 field = QSpinBox()
                 field.setRange(-999, 999)
-                field.setValue(self.scoring_config[mode][sign][key] if sign
-                               else self.scoring_config[mode][key])
+                field.setValue(self.scoring_config[mode][sign][key])
                 field.valueChanged.connect(self._auto_save_settings)
                 row.addWidget(field)
                 row.addStretch()
@@ -205,15 +260,6 @@ class SettingsPage(QWidget):
         layout.addLayout(neg_row)
         self._show_negative_tier()
 
-        hard_row = QHBoxLayout()
-        hard_row.addWidget(QLabel("黑名单仍强制排除"))
-        self.hard_blacklist_switch = SwitchButton()
-        self.hard_blacklist_switch.setChecked(self.scoring_config["hard_blacklist"])
-        self.hard_blacklist_switch.checkedChanged.connect(self._auto_save_settings)
-        hard_row.addWidget(self.hard_blacklist_switch)
-        hard_row.addStretch()
-        layout.addLayout(hard_row)
-        layout.addWidget(QLabel("默认关闭：评分模式下黑名单词条按负面等级扣分；开启后仍按原黑名单强制排除。"))
         return card
 
     def _show_negative_tier(self, *_):
@@ -232,12 +278,8 @@ class SettingsPage(QWidget):
     def _collect_scoring(self):
         result = normalize_scoring(self.scoring_config)
         result["enabled"] = self.scoring_switch.isChecked()
-        result["hard_blacklist"] = self.hard_blacklist_switch.isChecked()
         for (mode, sign, key), field in self.score_inputs.items():
-            if sign:
-                result[mode][sign][key] = field.value()
-            else:
-                result[mode][key] = field.value()
+            result[mode][sign][key] = field.value()
         return normalize_scoring(result)
 
     def _set_scoring_ui(self, value):
@@ -245,12 +287,9 @@ class SettingsPage(QWidget):
         self.scoring_switch.blockSignals(True)
         self.scoring_switch.setChecked(self.scoring_config["enabled"])
         self.scoring_switch.blockSignals(False)
-        self.hard_blacklist_switch.blockSignals(True)
-        self.hard_blacklist_switch.setChecked(self.scoring_config["hard_blacklist"])
-        self.hard_blacklist_switch.blockSignals(False)
         for (mode, sign, key), field in self.score_inputs.items():
             field.blockSignals(True)
-            field.setValue(self.scoring_config[mode][sign][key] if sign else self.scoring_config[mode][key])
+            field.setValue(self.scoring_config[mode][sign][key])
             field.blockSignals(False)
         self._show_negative_tier()
 
@@ -476,189 +515,146 @@ class SettingsPage(QWidget):
         return card
 
 
+    def set_separate_presets(self, separate, *, independent_loadout=False):
+        self.independent_loadout = independent_loadout
+        self.preset_target_combo.clear()
+        self.split_presets_btn.setVisible(not separate)
+        if separate:
+            self.preset_target_combo.addItem("商店筛选", "shop")
+            self.preset_target_combo.addItem("仓库清理", "repo")
+            self.preset_desc.setText("两个用途各自保存。配装使用仓库预设。导入只覆盖所选用途，不改变全局评分。")
+        else:
+            self.preset_target_combo.addItem("商店和仓库共享", "shared")
+            self.preset_desc.setText("当前商店和仓库共用预设，可将当前配置拆分为两份独立副本。")
+
+        if independent_loadout:
+            self.preset_target_combo.addItem("配装评分", "loadout")
+            self.preset_desc.setText("配装评分与自动筛选分别保存。导入只更改所选预设，评分权重保持不变。")
+
+    def _ask_split_presets(self):
+        if QMessageBox.question(
+                self, "拆分预设", "将当前共享预设分别复制到商店和仓库，保留原文件。\n"
+                "拆分后两页的修改不再同步，已有的独立配装库不变。此操作不能在界面中撤销。是否继续？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            self.window()._split_presets()
+        except OSError as exc:
+            write_failed(self, exc)
+        except ValueError as exc:
+            self._preset_error("拆分失败", str(exc))
+        else:
+            self._preset_success("拆分完成", "商店和仓库已开始使用独立预设")
+
+    def _selected_preset_scope(self):
+        return self.preset_target_combo.currentData()
+
+    def _get_selected_preset_manager(self, scope):
+        """Use the window-owned manager, with a lazy standalone fallback."""
+        main_window = self.window()
+        if scope == 'shared':
+            return main_window.preset_manager
+        manager = getattr(main_window, f"{scope}_preset_manager", None)
+        if manager is not None:
+            return manager
+
+        from core.preset_manager import PresetManager
+        return PresetManager(scope=scope)
+
+    def _preset_error(self, title, content):
+        InfoBar.error(
+            title=title, content=content, orient=Qt.Horizontal,
+            isClosable=True, position=InfoBarPosition.TOP,
+            duration=3000, parent=self
+        )
+
+    def _preset_success(self, title, content):
+        InfoBar.success(
+            title=title, content=content, orient=Qt.Horizontal,
+            isClosable=True, position=InfoBarPosition.TOP,
+            duration=3000, parent=self
+        )
+
     def _export_presets(self):
-        """导出预设配置文件"""
-        presets_file = get_user_data_path("data/presets.json")
+        """导出选定侧的预设配置文件。"""
+        scope = self._selected_preset_scope()
+        scope_title = self.preset_target_combo.currentText()
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        default_filename = f"presets_{scope}_{timestamp}.json"
 
-        # 检查预设文件是否存在
-        if not os.path.exists(presets_file):
-
-            InfoBar.error(
-                title="导出失败",
-                content="预设配置文件不存在",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP,
-                duration=3000,
-                parent=self
-            )
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, f"导出{scope_title}预设配置", default_filename,
+            "JSON Files (*.json);;All Files (*)"
+        )
+        if not file_path:
             return
 
-        # 生成默认文件名（带时间戳）
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        default_filename = f"presets_backup_{timestamp}.json"
-
-        # 打开文件保存对话框
-        file_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "导出预设配置",
-            default_filename,
-            "JSON Files (*.json);;All Files (*)"
-        )
-
-        if not file_path:
-            return  # 用户取消
-
         try:
-            with open(presets_file, 'r', encoding='utf-8') as source:
-                exported_data = json.load(source)
-            exported_data['scoring'] = self._collect_scoring()
-            with open(file_path, 'w', encoding='utf-8') as target:
-                json.dump(exported_data, target, ensure_ascii=False, indent=2)
+            manager = self._get_selected_preset_manager(scope)
+            if scope == 'shared' and not self.independent_loadout:
+                manager.export_presets(file_path, scoring=self._collect_scoring())
+            else:
+                manager.export_presets(file_path)
+            self._preset_success("导出成功", f"{scope_title}预设已导出到: {os.path.basename(file_path)}")
+        except OSError as exc:
+            write_failed(self, exc)
+        except (ValueError, TypeError) as e:
+            self._preset_error("导出失败", f"导出{scope_title}预设配置失败: {e}")
 
-            InfoBar.success(
-                title="导出成功",
-                content=f"预设配置已导出到: {os.path.basename(file_path)}",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP,
-                duration=3000,
-                parent=self
-            )
-
-        except Exception as e:
-            InfoBar.error(
-                title="导出失败",
-                content=f"导出预设配置失败: {e}",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP,
-                duration=3000,
-                parent=self
-            )
 
     def _import_presets(self):
-        """导入预设配置文件"""
-        presets_file = get_user_data_path("data/presets.json")
-
-        # 打开文件选择对话框
+        scope = self._selected_preset_scope()
+        title = self.preset_target_combo.currentText()
         file_path, _ = QFileDialog.getOpenFileName(
-
-            self,
-            "导入预设配置",
-            "",
-            "JSON Files (*.json);;All Files (*)"
-        )
-
+            self, f"导入{title}预设配置", "", "JSON Files (*.json);;All Files (*)")
         if not file_path:
-            return  # 用户取消
-
+            return
+        if scope == 'loadout':
+            note = "只替换配装流派，不更改商店、仓库或全局评分权重。"
+        elif scope == 'shared':
+            note = ("商店和仓库将同时更新。旧版筛选预设不改变配装评分。"
+                    if not self.independent_loadout else "商店和仓库将同时更新，独立配装库和评分权重保持不变。")
+        else:
+            note = "允许从旧共享预设或另一用途复制。另一侧预设和全局评分保持不变。"
+        if QMessageBox.question(
+                self, f"确认导入{title}预设", f"将覆盖当前{title}预设，并备份被替换的文件。\n{note}",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
         try:
-            # 读取并验证导入的文件
-            with open(file_path, 'r', encoding='utf-8') as f:
-                imported_data = json.load(f)
-
-            # 验证必要的字段
-            required_fields = ["version", "normal_general", "deepnight_general",
-                             "normal_dedicated", "deepnight_whitelist_dedicated",
-                             "deepnight_blacklist"]
-
-            missing_fields = [field for field in required_fields if field not in imported_data]
-            if missing_fields:
-                InfoBar.error(
-                    title="导入失败",
-                    content=f"配置文件格式不正确，缺少字段: {', '.join(missing_fields)}",
-                    orient=Qt.Horizontal,
-                    isClosable=True,
-                    position=InfoBarPosition.TOP,
-                    duration=3000,
-                    parent=self
-                )
-                return
-
-            # 备份当前配置
-            if os.path.exists(presets_file):
-                backup_file = f"{presets_file}.backup"
-                shutil.copy2(presets_file, backup_file)
-
-            # 写入新配置
-            os.makedirs(os.path.dirname(presets_file), exist_ok=True)
-            with open(presets_file, 'w', encoding='utf-8') as f:
-                # Only preset fields belong in presets.json. Scoring travels in
-                # exports, but is stored in settings.json at runtime.
-                json.dump({k: v for k, v in imported_data.items() if k != 'scoring'},
-                          f, ensure_ascii=False, indent=2)
-
-            # Legacy exports have no grades or scores: keep their old matching
-            # behavior until the user explicitly enables scoring again.
-            imported_scoring = normalize_scoring(imported_data.get('scoring'))
-            self._set_scoring_ui(imported_scoring)
-            self._auto_save_settings()
-
-            # 发送预设变更信号，让主窗口通知页面刷新
-            main_window = self.window()
-            if hasattr(main_window, 'preset_manager'):
-                main_window.preset_manager.load_presets()
-                if hasattr(main_window, '_on_presets_changed'):
-                    main_window._on_presets_changed()
-
-            InfoBar.success(
-                title="导入成功",
-                content=f"预设配置已导入并生效",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP,
-                duration=3000,
-                parent=self
-            )
-
-        except json.JSONDecodeError as e:
-            InfoBar.error(
-                title="导入失败",
-                content=f"配置文件格式错误: {e}",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP,
-                duration=3000,
-                parent=self
-            )
-        except Exception as e:
-            InfoBar.error(
-                title="导入失败",
-                content=f"导入预设配置失败: {e}",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP,
-                duration=3000,
-                parent=self
-            )
+            manager = self._get_selected_preset_manager(scope)
+            scoring = manager.import_presets(file_path, allow_cross_scope=True)
+            if scope == 'shared' and not self.independent_loadout and not manager.screening_only:
+                self._set_scoring_ui(normalize_scoring(scoring))
+                if self._auto_save_settings() is False:
+                    # 预设文件已经导入，不能将评分保存失败说成导入成功。
+                    self._set_scoring_ui(self.settings.get('scoring'))
+                    self.window()._on_presets_changed(scope)
+                    return
+            refresh = getattr(self.window(), "_on_presets_changed", None)
+            if callable(refresh):
+                refresh(scope)
+            self._preset_success("导入成功", f"{title}预设已导入并生效")
+        except OSError as exc:
+            write_failed(self, exc)
+        except (ValueError, TypeError) as e:
+            self._preset_error("导入失败", f"导入{title}预设配置失败: {e}")
 
     def _load_settings(self) -> dict:
         """加载设置"""
-        if not os.path.exists(self.settings_file):
-            # 首次启动，使用默认设置
-            default_settings = self._default_settings()
-
-            # 保存默认设置
-            try:
-                os.makedirs(os.path.dirname(self.settings_file), exist_ok=True)
-                with open(self.settings_file, 'w', encoding='utf-8') as f:
-                    json.dump(default_settings, f, ensure_ascii=False, indent=2)
-                print(f"[信息] 首次启动，创建默认设置")
-            except Exception as e:
-                print(f"[错误] 保存默认设置失败: {e}")
-
-            return default_settings
-
+        first_run = not os.path.exists(self.settings_file)
+        settings = self._default_settings() if first_run else load_settings_file(self.settings_file)
+        steam = SaveManager.resolve_steam_path(settings.get('steam_path'))
         try:
-            with open(self.settings_file, 'r', encoding='utf-8') as f:
-                settings = json.load(f)
-                settings.pop("stop_on_perfect_relic", None)
-                settings["developer_mode"] = True  # 兼容旧版隐藏开发者设置的配置
-                return settings
-        except Exception as e:
-            print(f"[错误] 加载设置失败: {e}")
-            return self._default_settings()
+            path = executable(settings.get('game_executable'))
+        except (NavigationError, OSError, ValueError):
+            path = detect_game(steam)
+        paths = {'steam_path': steam, 'game_executable': str(path or '')}
+        if first_run or any(settings.get(key) != value for key, value in paths.items()):
+            settings.update(paths)
+            write_json(self.settings_file, settings)
+        settings.pop("stop_on_perfect_relic", None)
+        settings["developer_mode"] = True  # 兼容旧版隐藏开发者设置的配置
+        return settings
 
     def _default_settings(self) -> dict:
         """默认设置"""
@@ -667,6 +663,7 @@ class SettingsPage(QWidget):
             "require_double_valid": True,
             "shop_require_double_valid": True,
             "shop_stop_on_perfect_relic": False,
+            "game_executable": "",
             "steam_path": "",
             "experimental_repo_navigation": True,
             "experimental_relative_brightness": False,
@@ -683,7 +680,7 @@ class SettingsPage(QWidget):
         """自动保存设置"""
         old_steam_path = self.settings.get("steam_path", "")
 
-        self.settings = {
+        pending = {
             **self.settings,
             "timing_debug": self.timing_debug_switch.isChecked(),
             "check_relic_id_consistency": self.check_relic_id_switch.isChecked(),
@@ -691,6 +688,7 @@ class SettingsPage(QWidget):
             "require_double_valid": not self.require_double_switch.isChecked(),
             "shop_require_double_valid": not self.shop_require_double_switch.isChecked(),
             "shop_stop_on_perfect_relic": self.shop_stop_on_perfect_switch.isChecked(),
+            "game_executable": self.game_path_input.text(),
             "steam_path": self.steam_path_input.text(),
             "experimental_repo_navigation": self.navigation_experiment_switch.isChecked() if hasattr(self, "navigation_experiment_switch") else self.settings.get("experimental_repo_navigation", True),
             "experimental_relative_brightness": self.relative_brightness_switch.isChecked() if hasattr(self, "relative_brightness_switch") else self.settings.get("experimental_relative_brightness", False),
@@ -702,20 +700,15 @@ class SettingsPage(QWidget):
         }
 
         try:
-            os.makedirs(os.path.dirname(self.settings_file), exist_ok=True)
-            with open(self.settings_file, 'w', encoding='utf-8') as f:
-                json.dump(self.settings, f, ensure_ascii=False, indent=2)
-
-            # 发送设置变更信号
-            self.settings_changed.emit(self.settings)
-
-            # Steam路径变更时发送专用信号
-            new_steam_path = self.settings.get("steam_path", "")
-            if new_steam_path != old_steam_path:
-                self.steam_path_changed.emit(new_steam_path)
-
-        except Exception as e:
-            print(f"[错误] 自动保存设置失败: {e}")
+            write_json(self.settings_file, pending)
+        except OSError as exc:
+            write_failed(self, exc)
+            return False
+        self.settings = pending
+        self.settings_changed.emit(self.settings)
+        if self.settings['steam_path'] != old_steam_path:
+            self.steam_path_changed.emit(self.settings['steam_path'])
+        return True
 
     def _get_threshold_value(self) -> float:
         """安全获取模板匹配阈值"""
@@ -728,51 +721,25 @@ class SettingsPage(QWidget):
             return 0.7
 
     def _save_settings(self):
-        """保存设置"""
-        self.settings = {
-            "game_window_title": self.window_title_input.text(),
-            "allow_operate_favorited": self.allow_favorited_switch.isChecked(),
-            "require_double_valid": not self.require_double_switch.isChecked(),
-            "steam_path": self.steam_path_input.text()
-        }
-
-        try:
-            os.makedirs(os.path.dirname(self.settings_file), exist_ok=True)
-            with open(self.settings_file, 'w', encoding='utf-8') as f:
-                json.dump(self.settings, f, ensure_ascii=False, indent=2)
-
-            InfoBar.success(
-                title="保存成功",
-                content="设置已保存",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP,
-                duration=2000,
-                parent=self
-            )
-
-            # 发送设置变更信号
-            self.settings_changed.emit(self.settings)
-
-        except Exception as e:
-            InfoBar.error(
-                title="保存失败",
-                content=f"保存设置失败: {e}",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP,
-                duration=3000,
-                parent=self
-            )
+        """手动保存和自动保存使用同一批设置。"""
+        if self._auto_save_settings():
+            InfoBar.success(title='保存成功', content='设置已保存', parent=self)
 
     def get_settings(self) -> dict:
         """获取当前设置"""
         return self.settings
 
+    def _finish_steam_path(self):
+        self.set_steam_path(self.steam_path_input.text())
+
     def set_steam_path(self, steam_path: str):
-        """接收存档页选择的路径，并沿用现有设置保存与通知流程。"""
-        if self.steam_path_input.text() != steam_path:
-            self.steam_path_input.setText(steam_path)
+        """存档页、浏览和手动输入使用相同的路径格式。"""
+        path = SaveManager.resolve_steam_path(steam_path)
+        self.steam_path_input.setText(path)
+        if self.settings.get('steam_path') != path:
+            if not self.game_path_input.text():
+                self._show_game_path(detect_game(path))
+            self._auto_save_settings()
 
     def _browse_steam_path(self):
         """浏览选择Steam安装目录"""
@@ -781,7 +748,7 @@ class SettingsPage(QWidget):
             self.steam_path_input.text() or os.path.expanduser("~")
         )
         if dir_path:
-            self.steam_path_input.setText(dir_path)
+            self.set_steam_path(dir_path)
 
 
     def _create_save_settings(self) -> CardWidget:

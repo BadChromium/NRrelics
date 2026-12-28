@@ -9,6 +9,17 @@ from core.utils import get_user_data_path
 _WRITE_LOCK = threading.Lock()
 
 
+def record_error(recorder, *args):
+    """记录失败不改变匹配结论，但调用方必须停止后续操作。"""
+    try:
+        if recorder.record(*args):
+            return None
+        detail = recorder.last_error
+    except Exception as exc:
+        detail = exc
+    return f"匹配记录写入失败，保留当前遗物并停止：{detail or '未知错误'}"
+
+
 class RelicRecorder:
     def __init__(self, path=None):
         self.path = path

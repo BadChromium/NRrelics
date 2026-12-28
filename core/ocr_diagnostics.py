@@ -1,8 +1,7 @@
 """Optional OCR evidence capture for the two automatic relic workflows.
 
 DEBUG CODE: remove this module and the marked call sites to remove capture.
-No game input is sent here. Capture failures are logged once and do not alter
-the existing purchase, favorite, or sell decisions.
+No game input is sent here. If enabled, failed writes stop the active task.
 """
 
 import csv
@@ -45,6 +44,10 @@ CALL_FIELDS = (
 )
 
 
+class CaptureWriteError(OSError):
+    """主动开启的诊断采集未能持久化；必须中止任务并报告。"""
+
+
 def capture_enabled(settings):
     """Existing OCR debug setting, plus an environment override for developers."""
     value = os.environ.get("NRRELIC_OCR_DIAGNOSTICS", "").strip().lower()
@@ -59,8 +62,7 @@ def create_capture_session(settings, source, mode, log):
         log(f"OCR 自动采集已开启，结果目录: {session.path}", "INFO")
         return session
     except Exception as exc:
-        log(f"OCR 自动采集初始化失败: {exc}", "WARNING")
-        return None
+        raise CaptureWriteError(f"OCR 自动采集初始化失败：{exc}") from exc
 
 
 class OcrCaptureSession:
@@ -70,7 +72,6 @@ class OcrCaptureSession:
         self.source = source
         self.mode = mode
         self.log = log
-        self.disabled = False
         parent = Path(os.environ.get("NRRELIC_OCR_DEBUG_DIR") or
                       get_user_data_path("debug_ocr/collections"))
         parent.mkdir(parents=True, exist_ok=True)
@@ -102,7 +103,7 @@ class OcrCaptureSession:
             return False
         success, encoded = cv2.imencode(".png", image)
         if not success:
-            return False
+            raise CaptureWriteError(f"无法编码 PNG：{path.name}")
         encoded.tofile(path)
         return True
 
@@ -126,20 +127,15 @@ class OcrCaptureSession:
 
     def record(self, screen, line_images, observation, trace, match, engine,
                index, context=None):
-        """Capture failures never change the caller's game action."""
-        if self.disabled:
-            return
+        """Do not let the controller continue after a failed evidence write."""
         try:
             self._record(screen, line_images, observation, trace, match, engine,
                          index, context or {})
         except Exception as exc:
-            self.disabled = True
-            self.log(f"OCR 自动采集写入失败，已关闭本轮采集: {exc}", "WARNING")
+            raise CaptureWriteError(f"OCR 自动采集写入失败：{exc}") from exc
 
     def record_navigation_check(self, screen, index, action, check):
         """DEBUG: keep a frame only when navigation remains ambiguous."""
-        if self.disabled:
-            return
         try:
             if action == "sale" and self.count:
                 directory = self.path / "samples" / f"{self.count:05d}"
@@ -163,7 +159,7 @@ class OcrCaptureSession:
                 "navigation_confirmed": check.confirmed,
             })
         except Exception as exc:
-            self.log(f"OCR 自动采集无法保存导航校验画面: {exc}", "WARNING")
+            raise CaptureWriteError(f"OCR 导航校验画面写入失败：{exc}") from exc
 
     def _record(self, screen, line_images, observation, trace, match, engine,
                 index, context):

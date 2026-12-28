@@ -4,6 +4,8 @@ from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScroll
 from PySide6.QtGui import QFont
 from qfluentwidgets import CardWidget
 
+from ui.config import APP_NAME, APP_VERSION
+
 
 class AboutPage(QWidget):
     """关于页面"""
@@ -40,11 +42,11 @@ class AboutPage(QWidget):
         info_layout.setContentsMargins(24, 20, 24, 20)
         info_layout.setSpacing(8)
 
-        app_name = QLabel("NRrelic Bot")
+        app_name = QLabel(APP_NAME)
         app_name.setStyleSheet("font-size: 18pt; font-weight: bold;")
         info_layout.addWidget(app_name)
 
-        desc_text = QLabel("艾尔登法环：黑夜君临 遗物管理工具")
+        desc_text = QLabel("遗物工坊 · 《艾尔登法环：黑夜君临》遗物筛选、库存管理与配装优化")
         desc_text.setFont(QFont("Segoe UI", 10))
         desc_text.setStyleSheet("color: #555;")
         info_layout.addWidget(desc_text)
@@ -61,7 +63,7 @@ class AboutPage(QWidget):
         version_title.setStyleSheet("font-size: 12pt; font-weight: bold;")
         version_layout.addWidget(version_title)
 
-        self.version_label = QLabel("v3.1.2")
+        self.version_label = QLabel(f"v{APP_VERSION}")
         self.version_label.setFont(QFont("Segoe UI", 9))
         self.version_label.setStyleSheet("color: gray;")
         version_layout.addWidget(self.version_label)
@@ -74,19 +76,18 @@ class AboutPage(QWidget):
         github_layout.setContentsMargins(24, 20, 24, 20)
         github_layout.setSpacing(8)
 
-        github_title = QLabel("开源项目")
+        github_title = QLabel("项目与来源")
         github_title.setStyleSheet("font-size: 12pt; font-weight: bold;")
         github_layout.addWidget(github_title)
 
-        github_link = QLabel('<a href="https://github.com/limbic07/NRrelics" style="color: #0066cc;">https://github.com/limbic07/NRrelics</a>')
-        github_link.setOpenExternalLinks(True)
-        github_link.setFont(QFont("Segoe UI", 9))
-        github_layout.addWidget(github_link)
-
-        github_desc = QLabel("欢迎访问GitHub项目页面，提交问题反馈或贡献代码。")
-        github_desc.setFont(QFont("Segoe UI", 9))
-        github_desc.setStyleSheet("color: gray;")
-        github_layout.addWidget(github_desc)
+        for caption, url in (
+            ("社区版 · BadChromium/NRrelics", "https://github.com/BadChromium/NRrelics/tree/community"),
+            ("上游项目 · limbic07/NRrelics 3.1.2", "https://github.com/limbic07/NRrelics/tree/3.1.2"),
+        ):
+            link = QLabel(f'<a href="{url}">{caption}</a>')
+            link.setOpenExternalLinks(True)
+            link.setFont(QFont("Segoe UI", 9))
+            github_layout.addWidget(link)
 
         layout.addWidget(github_card)
 
@@ -102,7 +103,8 @@ class AboutPage(QWidget):
 
         disclaimer_text = QLabel(
             "本软件仅供学习交流使用，使用本软件产生的任何后果由使用者自行承担。\n\n"
-            "• 本软件通过OCR识别和自动化操作辅助游戏，不修改游戏文件\n"
+            "• 仅限脱机使用。自动启动时如缺少 steam_appid.txt，会在游戏目录中创建该文件。\n"
+            "• 清理和购买会产生实际交易。恢复备份会覆盖存档，请先独立备份。\n"
             "• 使用本软件可能违反游戏服务条款，请谨慎使用\n"
             "• 开发者不对使用本软件导致的账号封禁或其他问题负责\n"
         )

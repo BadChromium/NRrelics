@@ -1,5 +1,5 @@
 """
-NRrelic Bot v2 - 主程序入口
+Relic Loom - 主程序入口
  - 异步初始化 OCR (使用 QThread)
 """
 
@@ -17,6 +17,8 @@ from PySide6.QtWidgets import (QApplication, QAbstractItemView, QAbstractScrollA
 from PySide6.QtCore import Signal, QObject, QThread, QEvent, Qt
 from PySide6.QtGui import QFont, QWheelEvent
 from qfluentwidgets import ComboBox as FluentComboBox
+from core.utils.storage import write_json
+from ui.task_guard import write_failed
 from ui import MainWindow
 from ui.dialogs.welcome_dialog import WelcomeDialog
 from core.utils import get_user_data_path
@@ -232,10 +234,9 @@ class Application:
                 else:
                     settings = {}
                 settings["welcome_shown"] = True
-                with open(settings_path, 'w', encoding='utf-8') as f:
-                    json.dump(settings, f, ensure_ascii=False, indent=2)
-            except Exception:
-                pass
+                write_json(settings_path, settings)
+            except (OSError, ValueError) as exc:
+                write_failed(self.window, exc)
 
     def run(self):
         """运行应用"""
@@ -247,8 +248,14 @@ class Application:
 
 def main():
     """主函数"""
-    app = Application()
-    sys.exit(app.run())
+    try:
+        app = Application()
+        sys.exit(app.run())
+    except (ValueError, OSError) as exc:
+        from PySide6.QtWidgets import QMessageBox
+        instance = QApplication.instance() or QApplication(sys.argv)
+        QMessageBox.critical(None, "无法加载或保存配置，已停止启动", str(exc))
+        sys.exit(1)
 
 
 if __name__ == "__main__":

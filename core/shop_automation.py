@@ -4,17 +4,19 @@
 """
 
 import time
-import numpy as np
 import pydirectinput
-import pyautogui
-import keyboard
+import keyboard as keyboard  # 兼容 3.1.2 模块导出；快捷键只由主窗口注册。
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from datetime import datetime
 from typing import Optional
 
-from core.relic_matcher import match_relic, log_match, preset_configuration_errors
-from core.relic_recorder import RelicRecorder
-from core.ocr_diagnostics import create_capture_session  # OCR 自动采集调试代码
+from core.relic_matcher import (match_relic, log_match, preset_configuration_errors,
+                                repository_rule_capacity)
+from core.relic_recorder import RelicRecorder, record_error
+from core.shop_results import ShopBatch, ShopCard
+from core.repository_navigation import NavigationError, RepositoryScreen
+from core.ocr_diagnostics import CaptureWriteError, create_capture_session  # OCR 自动采集调试代码
 from core.preset_manager import PresetManager
 from core.utils import DEBUG_ENABLED, debug_timer, affix_recorder, log_debug
 
@@ -62,15 +64,14 @@ class _ShopRoundTiming:
 class ShopAutomation:
     """商店自动化"""
 
+    _game_bound = False
+    _cancelled = None
+    _stats_callback = None
+    _minimum_balance = 0
+
     # ROI坐标（基于1080p）
     BASE_WIDTH = 1920
     BASE_HEIGHT = 1080
-
-    # 商人名称检测区域
-    MERCHANT_NAME_REGION = (135, 40, 330, 80)
-
-    # 遗物价格检测区域（基于1080p，用于OCR识别价格是否为600）
-    RELIC_PRICE_REGION = (155, 942, 195, 964)
 
     # 遗物购买坐标（基于模式）
     RELIC_PURCHASE_COORDS = {
@@ -80,28 +81,13 @@ class ShopAutomation:
         ("old", "deepnight"): (490, 890)
     }
 
-    # 商人界面入口坐标
-    MERCHANT_MENU_COORD = (170, 590)
-
     # 暗痕（货币）检测区域（基于1080p）
-    CURRENCY_REGION = (480, 100, 595, 135)
+    CURRENCY_REGION = RepositoryScreen.MERCHANT_BALANCE
 
     # 商店界面词条ROI（6行单行识别，基于1080p）
     SHOP_LINE_ROI_X_START = 666
     SHOP_LINE_ROI_X_END = 1300
-    SHOP_LINE_ROI_COORDS = [
-        # 第一组
-        (612, 634),   # 第 1 行
-        (634, 658),   # 第 2 行
-
-        # 第二组
-        (676, 700),   # 第 3 行
-        (700, 722),   # 第 4 行
-
-        # 第三组
-        (740, 764),   # 第 5 行
-        (764, 786),   # 第 6 行
-    ]
+    SHOP_LINE_ROI_COORDS = ShopCard.ROWS
 
     # 仅用于商店逐件筛选。沿用 v2.0.3 的 100ms 按住时间，缩短松开后的等待。
     RELIC_ACTION_HOLD_SECONDS = 0.1
@@ -109,12 +95,14 @@ class ShopAutomation:
 
     @staticmethod
     def _press_relic_action(key):
-        """Advance one relic; purchase and batch confirmation keep their old timing."""
-        pydirectinput.keyDown(key, _pause=False)
+        """逐件按键只发送一次；保留原按住时间，即使中断也要松开。"""
         try:
+            pressed = pydirectinput.keyDown(key, _pause=False)
             time.sleep(ShopAutomation.RELIC_ACTION_HOLD_SECONDS)
         finally:
-            pydirectinput.keyUp(key, _pause=False)
+            released = pydirectinput.keyUp(key, _pause=False)
+        if not pressed or not released:
+            raise NavigationError(f'无法确认按键 {key} 是否送达，已停止，不会重发')
         time.sleep(ShopAutomation.RELIC_ACTION_SETTLE_SECONDS)
 
     def __init__(self, ocr_engine, preset_manager, repo_filter, settings: dict):
@@ -135,6 +123,7 @@ class ShopAutomation:
         self.ocr_debug_session = None  # OCR 自动采集调试代码
         self.triple_callback = None
         self.stop_reason = None
+        self.write_error = None
 
         # 运行状态
         self.is_running = False
@@ -153,14 +142,15 @@ class ShopAutomation:
     def start_shopping(self, mode: str, version: str, stop_currency: int,
                       require_double: bool, log_callback=None, stats_callback=None,
                       sl_mode_enabled=False, sl_qualified_target=0,
-                      save_manager=None, steam_id="", backup_path="", triple_callback=None):
+                      save_manager=None, steam_id="", backup_path="", triple_callback=None,
+                      cancelled=None, preset_snapshot=None):
         """
         开始购买流程
 
         Args:
             mode: 模式 ("normal" 或 "deepnight")
             version: 版本 ("new" 或 "old")
-            stop_currency: 停止购买次数
+            stop_currency: 低于此暗痕余额时停止购买
             require_double: 是否需要双有效（True=双有效，False=三有效）
             log_callback: 日志回调函数
             stats_callback: 统计回调函数
@@ -171,10 +161,15 @@ class ShopAutomation:
             backup_path: 存档备份路径（SL模式需要）
         """
         self.stop_reason = None
+        self.write_error = None
+        self._cancelled = cancelled
+        self._stats_callback = stats_callback
+        self._minimum_balance = 0 if sl_mode_enabled and sl_qualified_target > 0 else stop_currency
         self.triple_callback = triple_callback
         self.repo_filter.settings = self.settings
         self.is_running = True
-        self.stats = {"total_purchased": 0, "qualified": 0, "unqualified": 0, "sold": 0}
+        self.stats = {"total_purchased": 0, "qualified": 0, "unqualified": 0, "sold": 0,
+                      "purchase_pending": False, "pending_sale": 0}
         self.qualified_relics.clear()
 
         # SL模式相关
@@ -190,41 +185,20 @@ class ShopAutomation:
             else:
                 log_debug(f"[{level}] {message}")
 
-        # 注册按0停止的快捷键
-        def on_zero_pressed():
-            self.stop()
-            log("收到停止信号，正在停止购买...", "WARNING")
-
         round_timing = None
         try:
-            general_preset, dedicated_presets, blacklist_preset = self._load_presets(mode)
-            errors = preset_configuration_errors(
-                general_preset, dedicated_presets, blacklist_preset,
-                scoring_config=self.settings.get("scoring"), mode=mode)
-            if errors:
-                for error in errors:
-                    log(error, "ERROR")
-                log("预设配置无效，已停止购买；请修正上述预设后重试。", "ERROR")
-                self.stop_reason = "error"
+            if cancelled and cancelled():
+                self.stop()
                 return
+            batch_price = RepositoryScreen.batch_price((version, mode))
+            if preset_snapshot is None:
+                preset_snapshot = self.prepare_rules(mode, require_double)
+            general_preset, dedicated_presets, blacklist_preset = preset_snapshot
 
             # ===== OCR 自动采集调试代码：每次购买建立独立会话；删除时移除此块及下方标记块 =====
             self.ocr_debug_session = create_capture_session(self.settings, "shop", mode, log)
             # ===== OCR 自动采集调试代码结束 =====
-            keyboard.add_hotkey('0', on_zero_pressed)
-            # 刷新窗口信息
-            self.repo_filter.refresh_window_info()
-
-            # 等待3秒，给用户时间切换到游戏界面
-            log("等待3秒，请切换到游戏商人界面...", "INFO")
-            for _ in range(30):
-                if not self.is_running:
-                    return
-                time.sleep(0.1)
-
-            if not self.repo_filter.validate_game_resolution(log):
-                self.stop_reason = "error"
-                return
+            self._prepare_game(log)
 
             # 1. 检测并进入商人界面
             if not self._enter_merchant_interface(log):
@@ -251,9 +225,13 @@ class ShopAutomation:
                     # 购买前检测暗痕，不足则执行存档恢复
                     with round_timing.measure("currency"):
                         current_currency = self._detect_currency(log)
-                    if current_currency >= 0 and current_currency < 10000:
+                    if current_currency < 0:
+                        raise NavigationError('未能核对暗痕，未购买或还原存档')
+                    if current_currency < batch_price:
+                        if first_purchase:
+                            raise NavigationError('本轮尚未购买且暗痕不足十连，已停止，未重复还原存档')
                         round_timing = None  # 存档恢复不属于十连购买计时
-                        log(f"暗痕不足 ({current_currency} < 10000)，合格遗物 {self.stats['qualified']}/{self.sl_qualified_target}，执行存档恢复...", "WARNING")
+                        log(f"暗痕不足 ({current_currency} < {batch_price})，合格遗物 {self.stats['qualified']}/{self.sl_qualified_target}，执行存档恢复...", "WARNING")
                         if not self._execute_sl_operation(log):
                             log("存档恢复操作失败，停止购买", "ERROR")
                             self.stop_reason = self.stop_reason or "error"
@@ -280,7 +258,9 @@ class ShopAutomation:
                     if stop_currency > 0:
                         with round_timing.measure("currency"):
                             current_currency = self._detect_currency(log)
-                        if current_currency >= 0 and current_currency < stop_currency:
+                        if current_currency < 0:
+                            raise NavigationError('未能核对暗痕，未购买')
+                        if current_currency < stop_currency:
                             log(f"暗痕不足（当前{current_currency} < 停止值{stop_currency}），停止购买", "WARNING")
                             self.stop_reason = "completed"
                             break
@@ -300,42 +280,56 @@ class ShopAutomation:
                     break
 
                 # 5. 处理购买的10个遗物
-                self._process_purchased_relics(
+                batch = self._process_purchased_relics(
                     mode, require_double, general_preset, dedicated_presets,
                     blacklist_preset, log, stats_callback, round_timing
                 )
 
-                # 6. 确认操作（按f）- 检查是否仍在运行
+                # 6. 完整处理十件后核实结果页，关闭一次并检查到账。
                 if not self.is_running:
                     break
                 with round_timing.measure("confirm"):
-                    pydirectinput.press('f')
-                    log("已确认操作", "INFO")
+                    self._settle_results(batch, log)
                 if round_timing.enabled:
                     log(round_timing.summary(self.stats["total_purchased"],
                                              round_timing.items == 10), "INFO")
                 round_timing = None
 
+        except CaptureWriteError as exc:
+            self.is_running = False
+            self.stop_reason = "error"
+            self.write_error = str(exc)
+            log(self.write_error, "ERROR")
         except Exception as e:
-            if self.stop_reason != "perfect_relic":
+            if self.stop_reason not in ("perfect_relic", "manual"):
                 self.stop_reason = "error"
-            log(f"购买过程出错: {e}", "ERROR")
+                log(f"购买过程出错: {e}", "ERROR")
         finally:
+            if self.stats.get('purchase_pending'):
+                log('购买确认已尝试，扣款待核实。请先检查余额和结果页，不要重复购买。', 'WARNING')
+            if self.stats.get('pending_sale'):
+                log(f"有 {self.stats['pending_sale']} 件待核实，未计入已售，请检查结果页和余额。", 'WARNING')
+            self._stats_callback = None
+            if self._game_bound:
+                self._game_bound = False
+                self.repo_filter.release_game()
             if (round_timing is not None and round_timing.enabled and
                     (round_timing.items or "purchase" in round_timing.parts)):
                 log(round_timing.summary(self.stats["total_purchased"], False), "INFO")
             if self.stop_reason is None:
                 self.stop_reason = "manual" if not self.is_running else "error"
             self.is_running = False
-            try:
-                keyboard.remove_hotkey('0')
-            except:
-                pass
+            self._cancelled = None
 
             # 保存调试数据
             if DEBUG_ENABLED:
-                # 保存词条记录
-                affix_file = affix_recorder.save_to_file()
+                if not self.write_error and not (cancelled and cancelled()):
+                    try:
+                        affix_recorder.save_to_file()
+                    except OSError as exc:
+                        self.stop_reason = "error"
+                        self.write_error = f"调试词条写入失败：{exc}"
+                        log(self.write_error, "ERROR")
 
                 # 输出耗时统计到终端
                 summary = debug_timer.get_summary()
@@ -352,14 +346,34 @@ class ShopAutomation:
             self.stop_reason = "manual"
         self.is_running = False
 
-    def _load_presets(self, mode: str):
-        """加载预设"""
-        general_preset = self.preset_manager.get_general_preset(mode)
-        dedicated_presets = self.preset_manager.get_dedicated_presets(mode)
-        blacklist_preset = None
-        if mode == "deepnight":
-            blacklist_preset = self.preset_manager.get_blacklist_preset()
-        return general_preset, dedicated_presets, blacklist_preset
+    def prepare_rules(self, mode, require_double):
+        """在创建任何回滚点之前一次性验证本轮副本。"""
+        snapshot = self._load_presets(mode, require_double)
+        errors = preset_configuration_errors(*snapshot, mode=mode, screening=True)
+        if errors:
+            raise ValueError("预设配置无效：" + "；".join(errors))
+        return snapshot
+
+    def _load_presets(self, mode: str, require_double=True):
+        """冻结本轮规则，避免运行中的编辑改变后续批次的筛选。"""
+        general = deepcopy(self.preset_manager.get_general_preset(mode))
+        dedicated = deepcopy(self.preset_manager.get_active_dedicated_presets(mode))
+        blacklist = deepcopy(self.preset_manager.get_blacklist_preset()) if mode == 'deepnight' else None
+        threshold = 2 if require_double else 3
+        if repository_rule_capacity(general, dedicated, blacklist, general_fallback='always') < threshold:
+            raise ValueError(f'商店预设不足：通用与单个已启用的专用预设合计需至少 {threshold} 条不同的有效词条')
+        return general, dedicated, blacklist
+
+    def _check_input(self):
+        if self._interrupted():
+            raise NavigationError("购买已停止")
+        if self._game_bound:
+            self.repo_filter.check_active()
+
+    def _press(self, key):
+        self._check_input()
+        if not pydirectinput.press(key):
+            raise NavigationError(f"无法确认按键 {key} 是否送达，已停止，不会重发")
 
     def _get_window_offset(self):
         """获取游戏窗口客户区的屏幕坐标偏移"""
@@ -368,249 +382,127 @@ class ShopAutomation:
             return client_rect[0], client_rect[1]
         return 0, 0
 
-    def _click_scaled_coord(self, base_coord):
-        """点击缩放后的坐标（自动加上窗口偏移）"""
-        x = int(base_coord[0] * self.repo_filter.scale_x)
-        y = int(base_coord[1] * self.repo_filter.scale_y)
-        offset_x, offset_y = self._get_window_offset()
-        screen_x = offset_x + x
-        screen_y = offset_y + y
-        pyautogui.moveTo(screen_x, screen_y)
-        time.sleep(0.1)
-        pydirectinput.press('f')
+    def _interrupted(self):
+        if self._cancelled and self._cancelled():
+            self.stop()
+        return not self.is_running
+
+    def _prepare_game(self, log):
+        self.repo_filter.prepare_window(self._interrupted, log)
+        self._check_input()
 
     def _enter_merchant_interface(self, log) -> bool:
-        """检测并进入商人界面"""
-        if DEBUG_ENABLED:
-            debug_timer.start("进入商人界面")
-
-        # 截图检测商人名称
-        image = self.repo_filter._capture_game_window()
-        if image is None:
-            log("无法捕获游戏窗口", "ERROR")
-            return False
-
-        # OCR识别商人名称区域
-        merchant_region = self.repo_filter._capture_region(self.MERCHANT_NAME_REGION)
-        result = self.ocr_engine.recognize_raw(merchant_region)
-        if result["success"] and result["entries"]:
-            text = "".join(result["entries"])
-            if "小壶商人巴萨" in text or "商人" in text:
-                log("已在商人界面", "INFO")
-                if DEBUG_ENABLED:
-                    elapsed = debug_timer.end("进入商人界面")
-                    debug_timer.record("进入商人界面", elapsed)
-                return True
-
-        # 不在商人界面，尝试进入
-        log("不在商人界面，尝试进入...", "INFO")
-        pydirectinput.press('m')
-        for _ in range(10):
-            if not self.is_running:
-                return False
-            time.sleep(0.1)
-
-        self._click_scaled_coord(self.MERCHANT_MENU_COORD)
-        for _ in range(10):
-            if not self.is_running:
-                return False
-            time.sleep(0.1)
-
-        # 验证是否进入
-        merchant_region = self.repo_filter._capture_region(self.MERCHANT_NAME_REGION)
-        result = self.ocr_engine.recognize_raw(merchant_region)
-        if result["success"] and result["entries"]:
-            text = "".join(result["entries"])
-            if "小壶商人巴萨" in text or "商人" in text:
-                log("已进入商人界面", "INFO")
-                if DEBUG_ENABLED:
-                    elapsed = debug_timer.end("进入商人界面")
-                    debug_timer.record("进入商人界面", elapsed)
-                return True
-
-        log("无法进入商人界面", "ERROR")
-        if DEBUG_ENABLED:
-            debug_timer.end("进入商人界面")
-        return False
+        if not self._game_bound:
+            self.repo_filter.bind_game(self._interrupted, log)
+            self._game_bound = True
+        return self.repo_filter.navigate_to_merchant()
 
     def _detect_currency(self, log) -> int:
-        """
-        检测当前暗痕数量
+        """同时核对商店、价格行和连续两帧的余额，不能从其他界面拼接数字。"""
+        currency = self.repo_filter.merchant_balance()
+        log(f"当前暗痕: {currency}", "INFO")
+        return currency
 
-        Returns:
-            暗痕数量，识别失败返回-1
-        """
-        currency_region = self.repo_filter._capture_region(self.CURRENCY_REGION)
-        if currency_region is None:
-            log("无法捕获暗痕区域", "WARNING")
-            return -1
+    def _read_result(self, batch):
+        return self.repo_filter.wait_for_evidence(
+            batch.read, '十连结果页、选中位置或词条未稳定，已停止，未重复按键',
+            agrees=ShopCard.agrees, timeout=12 if batch.previous is None else 5)
 
-        result = self.ocr_engine.recognize_raw(currency_region)
-        if not result["success"] or not result["entries"]:
-            log("暗痕识别失败", "WARNING")
-            return -1
+    def _apply_result(self, batch, card, sell):
+        self._check_input()
+        if not card.agrees(batch.read(self.repo_filter.read_screen())):
+            raise NavigationError('筛选前遗物或结果页已变化，未执行操作')
+        if sell or batch.kept + batch.marked < 9:
+            self._check_input()
+            self._press_relic_action('3' if sell else 'right')
+        batch.advance(card, sell)
+        self.stats['pending_sale'] = batch.marked
 
-        # 提取数字
-        text = "".join(result["entries"])
-        # 移除非数字字符
-        digits = "".join(c for c in text if c.isdigit())
+    def _settle_results(self, batch, log):
+        if not batch or not batch.complete or self.stats['pending_sale'] != batch.marked:
+            raise NavigationError('十连筛选未完成，未关闭结果页')
+        self._read_result(batch)
+        self._press('f')
 
-        if not digits:
-            log(f"暗痕文本无数字: {text}", "WARNING")
-            return -1
+        def settled(screen):
+            row = screen.merchant_row()
+            if not row or row != (screen.product_name(self._product), screen.PRODUCT_PRICES):
+                return None
+            balance = int(screen.text(screen.MERCHANT_BALANCE))
+            if ((batch.marked and balance > self._paid_balance)
+                    or (not batch.marked and balance == self._paid_balance)):
+                return balance
+            return None
 
-        try:
-            currency = int(digits)
-            log(f"当前暗痕: {currency}", "INFO")
-            return currency
-        except ValueError:
-            log(f"暗痕转换失败: {digits}", "WARNING")
-            return -1
-
-    def _capture_shop_line_rois(self, with_screen: bool = False) -> list:
-        """
-        截取商店界面6行单行ROI区域（用于单行OCR识别）
-
-        Returns:
-            6个单行图像的列表，每个图像是numpy数组
-        """
-        window_image = self.repo_filter._capture_game_window()
-        if window_image is None:
-            empty = [np.zeros((100, 100, 3), dtype=np.uint8) for _ in self.SHOP_LINE_ROI_COORDS]
-            return (empty, None) if with_screen else empty
-
-        line_images = []
-        for y_start, y_end in self.SHOP_LINE_ROI_COORDS:
-            region = (self.SHOP_LINE_ROI_X_START, y_start, self.SHOP_LINE_ROI_X_END, y_end)
-            x1, y1, x2, y2 = self.repo_filter._scale_region(region)
-            line_images.append(window_image[y1:y2, x1:x2])
-
-        # ===== OCR 自动采集调试代码：返回与六行 ROI 同一次拍摄的完整截图 =====
-        return (line_images, window_image) if with_screen else line_images
-        # ===== OCR 自动采集调试代码结束 =====
+        balance = self.repo_filter.wait_for_evidence(settled, '未核实商店结算，已停止，未重复关闭或购买')
+        self.stats['sold'] += batch.marked
+        self.stats['pending_sale'] = 0
+        if self._stats_callback:
+            self._stats_callback(self.stats.copy())
+        log(f'十连完成，保留 {batch.kept} 件，售出 {batch.marked} 件，余额 {balance}', 'SUCCESS')
 
     def _find_relic(self, log) -> bool:
-        """滚动寻找遗物（通过OCR识别价格是否为600）"""
-        if DEBUG_ENABLED:
-            debug_timer.start("寻找遗物")
-
-        max_scroll_attempts = 40
-        for i in range(max_scroll_attempts):
-            if not self.is_running:
-                if DEBUG_ENABLED:
-                    debug_timer.end("寻找遗物")
-                return False
-
-            pydirectinput.press('up')
-            time.sleep(0.1)
-
-            # 捕获价格区域并OCR识别
-            price_region = self.repo_filter._capture_region(self.RELIC_PRICE_REGION)
-            if price_region is not None and self._check_relic_price(price_region):
-                log(f"找到遗物（滚动{i+1}次）", "INFO")
-                if DEBUG_ENABLED:
-                    elapsed = debug_timer.end("寻找遗物")
-                    debug_timer.record("寻找遗物", elapsed)
-                return True
-
-        log("未找到遗物", "WARNING")
-        if DEBUG_ENABLED:
-            elapsed = debug_timer.end("寻找遗物")
-            debug_timer.record("寻找遗物", elapsed)
-        return False
-
-    def _check_relic_price(self, region_image) -> bool:
-        """通过OCR识别价格是否为600"""
-        if region_image is None or region_image.size == 0:
-            log_debug(f"[价格识别] 区域为空")
-            return False
-
-        result = self.ocr_engine.recognize_raw(region_image)
-        if not result["success"] or not result["entries"]:
-            log_debug(f"[价格识别] OCR识别失败")
-            return False
-
-        # 提取数字
-        text = "".join(result["entries"])
-        digits = "".join(c for c in text if c.isdigit())
-
-        log_debug(f"[价格识别] 识别文本: {text}, 提取数字: {digits}")
-
-        # 判断是否为600
-        if digits == "600":
-            log_debug(f"[价格识别] 价格匹配: 600")
-            return True
-
-        return False
+        self._check_input()
+        self.repo_filter.find_products()
+        return True
 
     def _execute_first_purchase(self, mode: str, version: str, log) -> bool:
-        """首次购买：移动鼠标到遗物位置 → 按F购买 → F2切换十连 → F确认 → F跳过动画"""
-        if DEBUG_ENABLED:
-            debug_timer.start("首次购买")
-
-        purchase_coord = self.RELIC_PURCHASE_COORDS.get((version, mode))
-        if purchase_coord is None:
-            log(f"未找到购买坐标: version={version}, mode={mode}", "ERROR")
-            if DEBUG_ENABLED:
-                debug_timer.end("首次购买")
-            return False
-
-        # 移动鼠标到遗物位置
-        x = int(purchase_coord[0] * self.repo_filter.scale_x)
-        y = int(purchase_coord[1] * self.repo_filter.scale_y)
-        offset_x, offset_y = self._get_window_offset()
-        screen_x = offset_x + x
-        screen_y = offset_y + y
-        pyautogui.moveTo(screen_x, screen_y)
+        """首次定位；首轮和后续十连共用同一套付款核对。"""
+        self._product = (version, mode)
+        x, y = self.RELIC_PURCHASE_COORDS[self._product]
+        left, top = self._get_window_offset()
+        point = left + int(x * self.repo_filter.scale_x), top + int(y * self.repo_filter.scale_y)
+        self._check_input()
+        self.repo_filter.move_pointer(point)
         time.sleep(0.1)
-
-        # 检查是否仍在运行
-        if not self.is_running:
-            if DEBUG_ENABLED:
-                debug_timer.end("首次购买")
-            return False
-
-        # 按F购买
-        pydirectinput.press('f')
-        pydirectinput.press('f2')
-        pydirectinput.press('f')
-        pydirectinput.press('f')
-
-        self.stats["total_purchased"] += 10
-        log(f"十连购买成功，总购买: {self.stats['total_purchased']}", "INFO")
-        if DEBUG_ENABLED:
-            elapsed = debug_timer.end("首次购买")
-            debug_timer.record("首次购买", elapsed)
-        return True
+        return self._purchase(log, point)
 
     def _execute_subsequent_purchase(self, log) -> bool:
-        """后续购买：直接按F购买 → F2切换十连 → F确认 → F跳过动画"""
-        if DEBUG_ENABLED:
-            debug_timer.start("后续购买")
+        return self._purchase(log)
 
-        # 检查是否仍在运行
-        if not self.is_running:
-            if DEBUG_ENABLED:
-                debug_timer.end("后续购买")
-            return False
-
-        pydirectinput.press('f')
-        pydirectinput.press('f2')
-        pydirectinput.press('f')
-        pydirectinput.press('f')
-
-        self.stats["total_purchased"] += 10
-        log(f"十连购买成功，总购买: {self.stats['total_purchased']}", "INFO")
-        if DEBUG_ENABLED:
-            elapsed = debug_timer.end("后续购买")
-            debug_timer.record("后续购买", elapsed)
+    def _purchase(self, log, point=None):
+        self._check_input()
+        if self.stats.get('purchase_pending'):
+            raise NavigationError('上次购买尚未核实，未重复购买')
+        game, product = self.repo_filter, self._product
+        balance = game.assert_product(product)
+        if balance < self._minimum_balance:
+            raise NavigationError('暗痕已低于停止值，未购买')
+        if point is not None:
+            game.assert_pointer(point)
+        self._press('f')
+        game.wait_for_evidence(lambda s: s.purchase_prompt(product, 1, balance),
+                               '未确认原石与初始购买数量，未切换十连')
+        self._press('f2')
+        game.wait_for_evidence(lambda s: s.purchase_prompt(product, 10, balance),
+                               '未确认十连数量、总价及高亮，未付款')
+        expected = balance - RepositoryScreen.batch_price(product)
+        self._check_input()
+        self.stats['purchase_pending'] = True
+        if self._stats_callback:
+            self._stats_callback(self.stats.copy())
+        self._press('f')
+        # 扣款即购买成功。此后 F 可能已经是“关闭”，绝不靠它跳过动画。
+        self._check_input()
+        self._paid_balance = game.wait_for_evidence(
+            lambda s: expected if s.menu() == 'merchant' and s.text(s.MERCHANT_BALANCE) == str(expected) else None,
+            '未确认十连扣款，已停止，未重试购买', timeout=12)
+        self.stats['purchase_pending'] = False
+        self.stats['total_purchased'] += 10
+        if self._stats_callback:
+            self._stats_callback(self.stats.copy())
+        log(f"已核实十连扣款，余额 {self._paid_balance}，共购买 {self.stats['total_purchased']} 件", 'INFO')
         return True
-
 
     def _process_purchased_relics(self, mode, require_double, general_preset,
                                    dedicated_presets, blacklist_preset, log, stats_callback,
                                    timing=None):
         """处理购买的10个遗物（参考仓库清理流程）"""
+        batch = ShopBatch(mode, self._paid_balance)
+        curse_layout = None
+        if mode == 'deepnight':
+            from core.save_inventory import deepnight_curse_layout
+            curse_layout = deepnight_curse_layout()
         timing = timing if timing is not None else _ShopRoundTiming()
         if DEBUG_ENABLED:
             debug_timer.start("处理10个遗物总耗时")
@@ -628,11 +520,8 @@ class ShopAutomation:
 
             # ===== OCR 自动采集调试代码：采集与 OCR 使用完全相同的一次截图 =====
             with timing.measure("capture"):
-                ocr_screen = None
-                if self.ocr_debug_session:
-                    line_images, ocr_screen = self._capture_shop_line_rois(with_screen=True)
-                else:
-                    line_images = self._capture_shop_line_rois()
+                card = self._read_result(batch)
+                line_images, ocr_screen = card.lines, card.image
                 ocr_trace = {} if self.ocr_debug_session else None
             # ===== OCR 自动采集调试代码结束 =====
 
@@ -666,7 +555,8 @@ class ShopAutomation:
                              "stopped_before_matching": True})
                 # ===== OCR 自动采集调试代码结束 =====
                 return
-            if not ocr_result["success"]:
+            issue = card.ocr_issue(ocr_result, curse_layout) if ocr_result["success"] else "OCR识别失败"
+            if issue:
                 # ===== OCR 自动采集调试代码：失败样本也保留 =====
                 if self.ocr_debug_session:
                     with timing.measure("debug"):
@@ -676,9 +566,9 @@ class ShopAutomation:
                             {"batch_position": i + 1, "batch_end": self.stats["total_purchased"]})
                 # ===== OCR 自动采集调试代码结束 =====
                 with timing.measure("result"):
-                    log("OCR识别失败，跳过", "ERROR")
+                    log(f"{issue}，保留该遗物", "WARNING")
                 with timing.measure("action"):
-                    self._press_relic_action('right')
+                    self._apply_result(batch, card, False)
                 continue
 
             # 记录词条到调试工具
@@ -742,11 +632,14 @@ class ShopAutomation:
                         "affixes": ocr_result["affixes"]
                     }
                     self.qualified_relics.append(relic_info)
-                    try:
-                        if not self.recorder.record("shop", mode, relic_info["index"], ocr_result, match_result):
-                            log(f"匹配记录写入失败，仍保留遗物: {self.recorder.last_error}", "WARNING")
-                    except Exception as exc:
-                        log(f"匹配记录写入失败，仍保留遗物: {exc}", "WARNING")
+                    self.write_error = record_error(self.recorder, 'shop', mode, relic_info['index'],
+                                                    ocr_result, match_result)
+                    if self.write_error:
+                        self.stop_reason = ('perfect_relic' if match_result.perfect and
+                                            self.settings.get('shop_stop_on_perfect_relic') else 'error')
+                        self.is_running = False
+                        log(self.write_error, 'ERROR')
+                        return
                     log_match(match_result, relic_info["index"], log)
                     if match_result.perfect and self.settings.get("shop_stop_on_perfect_relic", False):
                         self.stop_reason = "perfect_relic"
@@ -762,12 +655,12 @@ class ShopAutomation:
                     action_key = 'right'
                 else:
                     self.stats["unqualified"] += 1
-                    self.stats["sold"] += 1
-                    log("不合格遗物，出售", "INFO")
                     action_key = '3'
 
             with timing.measure("action"):
-                self._press_relic_action(action_key)
+                self._apply_result(batch, card, action_key == '3')
+            if action_key == '3':
+                log("不合格遗物，已标记待售", "INFO")
 
             # 更新统计
             if stats_callback:
@@ -777,12 +670,13 @@ class ShopAutomation:
         if DEBUG_ENABLED:
             total_time = debug_timer.end("处理10个遗物总耗时")
             debug_timer.record("处理10个遗物总耗时", total_time)
+        return batch
 
     def _match_affixes(self, ocr_result, general_preset, dedicated_presets,
                        blacklist_preset, require_double, mode="normal"):
         return match_relic(ocr_result, general_preset, dedicated_presets, blacklist_preset,
                            threshold=2 if require_double else 3, general_fallback="always",
-                           scoring_config=self.settings.get("scoring"), mode=mode)
+                           mode=mode, screening=True)
 
 
 
@@ -803,25 +697,25 @@ class ShopAutomation:
         log("开始退出到标题画面...", "INFO")
 
         # 1. 退出商人界面
-        pydirectinput.press('q')
+        self._press('q')
         time.sleep(0.5)
 
         # 2. 打开菜单
-        pydirectinput.press('escape')
+        self._press('escape')
         time.sleep(0.5)
 
         # 3. 导航到返回首页
-        pydirectinput.press('f1')
+        self._press('f1')
         time.sleep(0.3)
-        pydirectinput.press('up')
+        self._press('up')
         time.sleep(0.3)
-        pydirectinput.press('f')  # 切换页面
+        self._press('f')  # 切换页面
         time.sleep(0.3)
-        pydirectinput.press('f')
+        self._press('f')
         time.sleep(0.3)
-        pydirectinput.press('left')
+        self._press('left')
         time.sleep(0.3)
-        pydirectinput.press('f')  # 确认返回首页
+        self._press('f')  # 确认返回首页
 
         # 4. 等待返回首页画面
         log("等待返回首页画面...", "INFO")
@@ -830,47 +724,24 @@ class ShopAutomation:
                 return False
             time.sleep(0.1)
 
-        # 5. 恢复存档
-        log("恢复存档...", "INFO")
-        success, msg = self.save_manager.restore_save(self.steam_id, self.backup_path)
-        if not success:
-            log(f"存档恢复失败: {msg}", "ERROR")
+        # 不以时间或角落的一串数字推断“已回到标题”。
+        self._check_input()
+        if self.repo_filter.wait_for_title() is not True:
+            raise NavigationError('未确认安全的标题画面，已取消还原')
+        log('已确认标题画面，恢复本轮存档…', 'INFO')
+        self._check_input()
+        try:
+            success, msg = self.save_manager.restore_save(self.steam_id, self.backup_path, automatic=True)
+            if not success:
+                raise OSError(msg)
+        except Exception as exc:
+            self.write_error = f'存档恢复失败：{exc}'
+            self.stop_reason = 'error'
+            self.is_running = False
+            log(self.write_error, 'ERROR')
             return False
-        log("存档恢复成功", "SUCCESS")
-
-        # 6. 不断按f并检测是否进入游戏界面
-        # 检测区域：(1780, 1000, 1870, 1025) 基于1080p，出现数字则判定已进入游戏
-        GAME_DETECT_REGION = (1780, 1000, 1870, 1025)
-        log("读取存档并等待进入游戏...", "INFO")
-
-        import re as _re
-        max_attempts = 120  # 最多尝试120次（约60秒）
-        entered_game = False
-
-        for attempt in range(max_attempts):
-            if not self.is_running:
-                return False
-
-            pydirectinput.press('f')
-            time.sleep(0.5)
-
-            # 截取检测区域并OCR
-            try:
-                detect_image = self.repo_filter._capture_region(GAME_DETECT_REGION)
-                if detect_image is not None and detect_image.size > 0:
-                    result = self.ocr_engine.recognize_raw(detect_image)
-                    if result.get("success") and result.get("entries"):
-                        text = result["entries"][0]
-                        if _re.search(r'\d', text) and '.' not in text:
-                            log(f"检测到游戏界面（识别到: {text}）", "SUCCESS")
-                            entered_game = True
-                            break
-            except Exception as e:
-                pass  # 截图或OCR失败时继续尝试
-
-        if not entered_game:
-            log("等待进入游戏超时", "ERROR")
-            return False
+        self._check_input()
+        self.repo_filter.continue_offline()
 
         # 7. 等待游戏界面稳定
         for _ in range(20):
@@ -883,14 +754,8 @@ class ShopAutomation:
 
     @staticmethod
     def _triple_result(observation, match, ordinal):
-        positives = {a.get('cleaned_text') for a in observation.get('affixes', [])
-                     if a.get('is_positive') and a.get('cleaned_text')}
-        candidates = list(match.preset_matches)
-        for extra in (match.best_match, match.candidate_match):
-            if extra is not None and extra not in candidates:
-                candidates.append(extra)
-        triples = [m for m in candidates if m.configuration_valid
-                   and len(positives.intersection(m.matched_affixes)) >= 3]
+        # 自动筛选只计算原生正面；使用匹配器已去重并归并别名的结果。
+        triples = [m for m in match.preset_matches if m.configuration_valid and m.effective_count >= 3]
         if not triples:
             return None
         return {'index': ordinal, 'affixes': observation.get('affixes', []),

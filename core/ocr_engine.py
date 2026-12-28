@@ -111,6 +111,13 @@ class VocabularyLoader:
 
 class EntryCorrector:
     """词条纠错器，使用模糊匹配修正OCR错误"""
+
+    # 新版游戏的无等级文本与既有预设名称不同。只转换完整词条，保留旧配置的键。
+    _BASE_NAMES = {
+        '提升对骤死的抵抗力': '提升对死亡的抵抗力',  # 7003300
+        '涂抹油脂类道具时，能额外提升物理攻击力': '涂抹油脂类道具时，能额外提升攻击力',  # 7030900
+    }
+
     def __init__(self, vocabulary: list, threshold: float = 0.8):
         self.vocabulary = vocabulary
         self.threshold = threshold
@@ -138,6 +145,15 @@ class EntryCorrector:
         纠正单个词条
         返回: (corrected_text, similarity, is_corrected)
         """
+        if ocr_text in self.vocabulary:
+            return ocr_text, 1.0, True
+        base = self._BASE_NAMES.get(ocr_text)
+        if base and base in self.vocabulary:
+            return base, self._calculate_similarity(ocr_text, base), True
+        # 缺少等级的短属性名无从判定是 +1、+2 还是 +3，交给下一步断行处理。
+        if (ocr_text in {'生命力', '集中力', '信仰', '智力', '耐力', '气', '力气', '感应', '灵巧'}
+                and ocr_text not in self.vocabulary):
+            return ocr_text, 0.0, False
         best_match = None
         best_similarity = 0.0
 
@@ -150,6 +166,11 @@ class EntryCorrector:
         # 使用动态阈值
         dynamic_threshold = self._get_dynamic_threshold(ocr_text)
         if best_similarity >= dynamic_threshold:
+            # 不能凭字形相似度补等级、丢弃等级或把不明数字改成词库里的另一个等级。
+            if '+' in ocr_text or '+' in best_match:
+                tier = re.search(r'\+[0-9]+$', ocr_text)
+                if not tier or ocr_text.count('+') != 1 or not best_match.endswith(tier.group()):
+                    return ocr_text, best_similarity, False
             return (best_match, best_similarity, True)
         else:
             return (ocr_text, best_similarity, False)
@@ -212,31 +233,8 @@ def postprocess_text(text: str) -> str:
 
 
 def split_entries(text: str) -> list:
-    """将文本按词条分割"""
-    text = postprocess_text(text)
-
-    # 按 | 分割词条
-    entries = text.split('|')
-
-    # 处理分行问题：将每一行作为单独的词条
-    processed_entries = []
-
-    # 定义需要补充"+1"的不完整词条（通常是多行词条的最后一行）
-    # 有时ocr抽风,只能手动划为+1了
-    INCOMPLETE_KEYWORDS = {'信仰', '智力', '耐力', '气', '感应','灵巧'}
-
-    for entry in entries:
-        lines = entry.split('\n')
-        for line in lines:
-            line = line.strip()
-            if line:  # 只添加非空行
-                # 检查是否是不完整的词条（仅包含关键词，没有数字后缀）
-                # 例如："信仰" → "信仰+1", "气" → "气+1"
-                if line in INCOMPLETE_KEYWORDS:
-                    line = line + '+1'
-                processed_entries.append(line)
-
-    return processed_entries
+    """保留换行处的原文。独立的“信仰”等也可能是上一行的末尾，不能擅自补 +1。"""
+    return [part.strip() for part in re.split(r'[|\n]', postprocess_text(text)) if part.strip()]
 
 
 def split_missing_separator_entries(entries: list, positive_vocabulary: list,
@@ -260,7 +258,8 @@ def split_missing_separator_entries(entries: list, positive_vocabulary: list,
             if not entry.startswith(positive):
                 continue
             suffix = entry[len(positive):]
-            if not suffix:
+            # 不能让负面词条的模糊匹配吞掉正面词条的等级或残缺数字。
+            if not suffix or '+' in suffix or suffix[0].isdigit():
                 continue
             scores = [
                 (negative_corrector._calculate_similarity(suffix, negative), negative)
@@ -281,122 +280,15 @@ def split_missing_separator_entries(entries: list, positive_vocabulary: list,
 
 
 def correct_entries(entries: list, corrector: EntryCorrector) -> list:
-    """
-    对词条列表进行纠错，支持动态断行合并
-
-    逻辑：
-    1. 对于未被纠正的词条，尝试与下一行合并（仅一次）
-    2. 清洗规则：删除下一行的前导噪声（如'万'、'了'、'可'、'"'、空格）
-    3. 计算相似度：对比原始行和合并行与词条库的匹配分数
-    4. 决策：仅当 Score(合并) > Score(原始) 时才合并
-    5. 防护：已尝试合并的行不会再次尝试与其他行合并
-    """
-    corrected_entries = []
-    skip_next = False
-    merge_attempted = set()  # 记录已尝试合并的行索引
-
-    # 定义需要清洗的前导噪声字符
-    NOISE_CHARS = {'万', '了', '可', '"', '"', ''', ''', ' ', '　'}
-
-    def clean_leading_noise(text: str) -> str:
-        """清洗文本前导的噪声字符"""
-        i = 0
-        while i < len(text) and text[i] in NOISE_CHARS:
-            i += 1
-        return text[i:]
-
-    for i, entry in enumerate(entries):
-        if skip_next:
-            skip_next = False
-            continue
-
-        # 获取当前行的相似度信息
-        corrected_text, similarity, is_corrected = corrector.correct_entry(entry)
-
-        # 检查是否需要尝试合并：当前行未被纠正、存在下一行、且该行未曾尝试过合并
-        should_try_merge = (
-            (not is_corrected or
-             (entry != corrected_text and corrected_text.startswith(entry))) and
-            i + 1 < len(entries) and  # 存在下一行
-            i not in merge_attempted  # 该行未曾尝试过合并
-        )
-
-        if should_try_merge:
-            next_entry = entries[i + 1]
-
-            # 清洗下一行的前导噪声
-            cleaned_next = clean_leading_noise(next_entry)
-
-            if cleaned_next:  # 清洗后仍有内容
-                # 创建候选合并字符串
-                merged_candidate = entry + cleaned_next
-
-                # 计算合并后的相似度
-                merged_text, merged_similarity, merged_is_corrected = corrector.correct_entry(merged_candidate)
-
-                # 决策：仅当合并后相似度更高时才合并
-                if (merged_is_corrected and merged_similarity > similarity and
-                        (not is_corrected or
-                         (merged_text == corrected_text and
-                          merged_candidate == corrected_text))):
-                    log_debug(f"    [动态合并] {entry}")
-                    log_debug(f"             + {next_entry}")
-                    log_debug(f"             -> {merged_text} (原始: {similarity:.2%}, 合并: {merged_similarity:.2%})")
-                    corrected_entries.append(merged_text)
-                    skip_next = True
-                    merge_attempted.add(i)  # 标记该行已尝试合并
-                    continue
-
-            # 标记该行已尝试合并（即使合并失败）
-            merge_attempted.add(i)
-
-        # 输出纠错结果
-        if is_corrected:
-            pass  # 纠错成功
-        else:
-            pass  # 保留原文
-
-        corrected_entries.append(corrected_text)
-
-    return corrected_entries
+    """简单与详细接口使用相同的断行规则。"""
+    return [row['text'] for row in correct_entries_with_info(entries, corrector)]
 
 
 def correct_entries_with_info(entries: list, corrector: EntryCorrector, original_text: str = None,
-                              trace: dict = None) -> list:
-    """
-    对词条列表进行纠错，支持动态断行合并，返回详细信息
-
-    返回格式：
-    [
-        {
-            "text": str,           # 纠错后的文本
-            "raw_text": str,       # 原始OCR文本（仅在DEBUG_ENABLED时保存，来自original_text）
-            "similarity": float,   # 相似度
-            "is_corrected": bool   # 是否纠正
-        },
-        ...
-    ]
-
-    防护机制：
-    1. 已尝试合并的行不会再次尝试与其他行合并
-    2. 被成功合并的行会被标记，不会再单独处理
-    """
+                              trace: dict = None, line_numbers=None) -> list:
+    """按顺序消费一行或两行，不跨过下一组词条。行号为原始六行中的零基索引。"""
     result = []
-    skip_next = False
-    merge_attempted = set()  # 记录已尝试合并的行索引
-    merged_indices = set()   # 记录被成功合并的行索引
 
-    # 定义需要清洗的前导噪声字符
-    NOISE_CHARS = {'万', '了', '可', '"', '"', ''', ''', ' ', '　'}
-
-    def clean_leading_noise(text: str) -> str:
-        """清洗文本前导的噪声字符"""
-        i = 0
-        while i < len(text) and text[i] in NOISE_CHARS:
-            i += 1
-        return text[i:]
-
-    # ===== OCR 自动采集调试代码：记录实际纠错调用及动态阈值；删除时移除此局部函数和下方两处调用 =====
     def correct_with_trace(text):
         corrected, similarity, accepted = corrector.correct_entry(text)
         if trace is not None:
@@ -409,98 +301,45 @@ def correct_entries_with_info(entries: list, corrector: EntryCorrector, original
                 "accepted_by_corrector": bool(accepted),
             })
         return corrected, similarity, accepted
-    # ===== OCR 自动采集调试代码结束 =====
 
-    for i, entry in enumerate(entries):
-        # 如果这一行已经被合并过，跳过它
-        if i in merged_indices:
-            skip_next = False
-            continue
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        text, score, accepted = correct_with_trace(entry)
+        used = 1
+        # 一件遗物最多三组、每组两行。不能把分隔符两边或下一组的文本吞入上一条。
+        if i + 1 < len(entries) and (line_numbers is None or (
+                line_numbers[i] % 2 == 0 and line_numbers[i + 1] == line_numbers[i] + 1)):
+            tail = entries[i + 1]
+            # 完整的独立词条不参与模糊拼接；明确写在下一行的等级可做精确拼接。
+            if not accepted or text != entry or re.fullmatch(r'\+\d+', tail):
+                candidate = entry + tail
+                merged, similarity, valid = correct_with_trace(candidate)
+                if not valid and not accepted:
+                    cleaned = tail.lstrip('万了可"\' 　')
+                    if cleaned and cleaned != tail:
+                        merged, similarity, valid = correct_with_trace(entry + cleaned)
+                exact = valid and merged == candidate
+                # 相似度变高不等于纠错成功；不能用未知前缀吸收一个可独立识别的词条。
+                if exact or (valid and not accepted and similarity > score
+                             and not correct_with_trace(tail)[2]):
+                    text, score, accepted = merged, similarity, True
+                    used = 2
 
-        if skip_next:
-            skip_next = False
-            continue
-
-        # 获取当前行的相似度信息
-        corrected_text, similarity, is_corrected = correct_with_trace(entry)
-
-        # 检查是否需要尝试合并：当前行未被纠正、存在下一行、且该行未曾尝试过合并
-        should_try_merge = (
-            (not is_corrected or
-             (entry != corrected_text and corrected_text.startswith(entry))) and
-            i + 1 < len(entries) and  # 存在下一行
-            i not in merge_attempted  # 该行未曾尝试过合并
-        )
-
-        if should_try_merge:
-            next_entry = entries[i + 1]
-
-            # 清洗下一行的前导噪声
-            cleaned_next = clean_leading_noise(next_entry)
-
-            if cleaned_next:  # 清洗后仍有内容
-                # 创建候选合并字符串
-                merged_candidate = entry + cleaned_next
-
-                # 计算合并后的相似度
-                merged_text, merged_similarity, merged_is_corrected = correct_with_trace(merged_candidate)
-
-                # 决策：仅当合并后相似度更高时才合并
-                if (merged_is_corrected and merged_similarity > similarity and
-                        (not is_corrected or
-                         (merged_text == corrected_text and
-                          merged_candidate == corrected_text))):
-                    log_debug(f"    [动态合并] {entry}")
-                    log_debug(f"             + {next_entry}")
-                    log_debug(f"             -> {merged_text} (原始: {similarity:.2%}, 合并: {merged_similarity:.2%})")
-                    result_item = {
-                        "text": merged_text,
-                        "similarity": merged_similarity,
-                        "is_corrected": True  # 合并成功就标记为已纠正，避免再次记录为失败
-                    }
-                    # 仅在DEBUG_ENABLED时保存原始文本
-                    if DEBUG_ENABLED and original_text:
-                        result_item["raw_text"] = original_text  # 保存真正的原始OCR文本
-                    result.append(result_item)
-                    # ===== OCR 自动采集调试代码：保留合并输出与原始词条的对应关系 =====
-                    if trace is not None:
-                        trace.setdefault("correction_sources", []).append({
-                            "entry_numbers": [i + 1, i + 2],
-                            "raw_text": entry + " | " + next_entry,
-                            "merged": True,
-                            "merge_accepted_by_corrector": bool(merged_is_corrected),
-                        })
-                    # ===== OCR 自动采集调试代码结束 =====
-                    skip_next = True
-                    merge_attempted.add(i)  # 标记该行已尝试合并
-                    merged_indices.add(i + 1)  # 标记下一行已被合并，不再单独处理
-                    continue
-
-            # 标记该行已尝试合并（即使合并失败）
-            merge_attempted.add(i)
-
-        # 输出纠错结果
-        if is_corrected:
-            pass  # 纠错成功
-        else:
-            pass  # 保留原文
-
-        result_item = {
-            "text": corrected_text,
-            "similarity": similarity,
-            "is_corrected": is_corrected
-        }
-        # 仅在DEBUG_ENABLED时保存原始文本
+        item = {"text": text, "similarity": score, "is_corrected": accepted}
+        if line_numbers is not None:
+            # 保留物理起始行，同一行拆出的正、负词条共享行号；跨行词条沿用首行。
+            item['source_line'] = line_numbers[i]
         if DEBUG_ENABLED and original_text:
-            result_item["raw_text"] = original_text  # 保存真正的原始OCR文本
-        result.append(result_item)
-        # ===== OCR 自动采集调试代码：保留单行输出与原始词条的对应关系 =====
+            item["raw_text"] = original_text
+        result.append(item)
         if trace is not None:
-            trace.setdefault("correction_sources", []).append({
-                "entry_numbers": [i + 1], "raw_text": entry, "merged": False,
-            })
-        # ===== OCR 自动采集调试代码结束 =====
-
+            source = {"entry_numbers": list(range(i + 1, i + used + 1)),
+                      "raw_text": " | ".join(entries[i:i + used]), "merged": used == 2}
+            if used == 2:
+                source["merge_accepted_by_corrector"] = True
+            trace.setdefault("correction_sources", []).append(source)
+        i += used
     return result
 
 
@@ -721,7 +560,7 @@ class OCREngine:
             log_debug(f"[错误] 单行OCR识别失败: {e}")
             return "", 0.0
 
-    def recognize_with_classification(self, image: np.ndarray, mode: str = "normal") -> dict:
+    def recognize_with_classification(self, image: np.ndarray, mode: str = "normal", trace: dict = None) -> dict:
         """
         执行OCR识别并分类词条（正面/负面）
         支持重试机制：如果识别不到任何词条库内的词条，最多重试3次
@@ -791,7 +630,7 @@ class OCREngine:
                     trace["correction_sources"] = []
                 # ===== OCR 自动采集调试代码结束 =====
                 if self.corrector and CORRECTION_CONFIG["enabled"]:
-                    corrected_info = correct_entries_with_info(raw_entries, self.corrector, text if DEBUG_ENABLED else None)
+                    corrected_info = correct_entries_with_info(raw_entries, self.corrector, text if DEBUG_ENABLED else None, trace=trace)
                 else:
                     # 如果没有纠错器，直接使用原始词条
                     for entry_number, entry in enumerate(raw_entries, 1):
@@ -912,11 +751,10 @@ class OCREngine:
                     if attempt is not None:
                         attempt["lines"].append({"text": text, "score": float(score)})
                     # ===== OCR 自动采集调试代码结束 =====
-                    if text:
-                        all_text.append(text)
+                    all_text.append(text or "")
                 line_ocr_time = (time.time() - line_ocr_start) * 1000
 
-                if not all_text:
+                if not any(all_text):
                     if retry < max_retry - 1:
                         log_debug(f"[重试 {retry + 1}/{max_retry}] OCR未识别到任何文字，重试中...")
                         time.sleep(0.3)
@@ -935,7 +773,11 @@ class OCREngine:
 
                 # 处理文本（符号标准化、分割词条）
                 split_start = time.time()
-                raw_entries = split_entries(combined_text)
+                raw_entries, line_numbers = [], []
+                for number, line in enumerate(all_text):
+                    parts = split_entries(line)
+                    raw_entries.extend(parts)
+                    line_numbers.extend([number] * len(parts))
                 # ===== OCR 自动采集调试代码 =====
                 if trace is not None:
                     trace["raw_joined"] = combined_text
@@ -943,19 +785,19 @@ class OCREngine:
                     trace["split_entries"] = list(raw_entries)
                 # ===== OCR 自动采集调试代码结束 =====
                 if mode == "deepnight":
-                    raw_entries = [
-                        part
-                        for entry in split_missing_separator_entries(
-                            raw_entries, getattr(self, "vocabulary_pos", []),
-                            getattr(self, "vocabulary_neg", []),
-                            EntryCorrector(getattr(self, "vocabulary_neg", [])),
-                            getattr(self.corrector, "vocabulary", []),
-                        )
-                        for part in entry
-                    ]
+                    repaired = split_missing_separator_entries(
+                        raw_entries, getattr(self, "vocabulary_pos", []),
+                        getattr(self, "vocabulary_neg", []),
+                        EntryCorrector(getattr(self, "vocabulary_neg", [])),
+                        getattr(self.corrector, "vocabulary", []),
+                    )
+                    raw_entries = [part for entry in repaired for part in entry]
+                    line_numbers = [n for n, entry in zip(line_numbers, repaired) for _ in entry]
                 # ===== OCR 自动采集调试代码 =====
                 if trace is not None:
                     trace["entries_after_separator_repair"] = list(raw_entries)
+                    trace["current_retry"] = retry + 1
+                    trace["correction_sources"] = []
                 # ===== OCR 自动采集调试代码结束 =====
                 split_time = (time.time() - split_start) * 1000
 
@@ -966,7 +808,7 @@ class OCREngine:
                     corrected_info = correct_entries_with_info(
                         raw_entries, self.corrector,
                         original_combined_text if DEBUG_ENABLED else None,
-                        trace=trace)
+                        trace=trace, line_numbers=line_numbers)
                 else:
                     # 如果没有纠错器，直接使用原始词条
                     for entry in raw_entries:
@@ -995,6 +837,7 @@ class OCREngine:
                         affixes.append({
                             "text": info["text"],
                             "cleaned_text": info["text"],
+                            "source_line": info.get("source_line"),
                             "is_positive": is_positive,
                             "is_unknown": False,
                             "similarity": info["similarity"]

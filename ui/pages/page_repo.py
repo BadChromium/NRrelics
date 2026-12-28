@@ -10,12 +10,15 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
 from PySide6.QtCore import Qt, Signal, QThread, QMimeData, QPoint, QTimer
 from PySide6.QtGui import QFont, QIntValidator, QDrag, QPixmap
 import win32api
+import win32gui
 import pywintypes
 from qfluentwidgets import (CardWidget, PrimaryPushButton, PushButton,
                            ComboBox, MessageBox, InfoBar, InfoBarPosition,
                            isDarkTheme, BodyLabel)
 
-from core.preset_manager import PresetManager, PRESET_TYPE_NORMAL_WHITELIST, PRESET_TYPE_DEEPNIGHT_WHITELIST
+from core.utils.storage import write_json
+from ui.task_guard import can_start, page_settings, set_task_ready, task_settings, write_failed, writes_data
+from core.preset_manager import commit_dedicated, set_all_active, PresetManager, PRESET_TYPE_NORMAL_WHITELIST, PRESET_TYPE_DEEPNIGHT_WHITELIST
 from core.relic_scoring import normalize_scoring
 from ui.components.logger_widget import LoggerWidget
 from core.utils import get_user_data_path
@@ -23,9 +26,17 @@ import json
 import os
 from datetime import datetime
 
+SCREENING_NOTICE = "自动筛选按原生正面词条数、必须组和黑名单例外判定，不按分数保留遗物。"
+
 # 持久化数据文件路径
 SOLD_RELICS_FILE = get_user_data_path("data/repo_sold_relics.json")
 FAVORITED_RELICS_FILE = get_user_data_path("data/repo_favorited_relics.json")
+
+
+def show_grades(page, settings):
+    manager = getattr(page, 'preset_manager', None)
+    return (getattr(manager, 'screening_only', False) is not True
+            and normalize_scoring(settings.get('scoring'))['enabled'])
 
 
 class DragDropContainer(QWidget):
@@ -122,7 +133,6 @@ class DragDropContainer(QWidget):
 class CleaningThread(QThread):
     """清理线程"""
     log_signal = Signal(str, str)  # (message, level)
-    finished_signal = Signal()
     qualified_relic_signal = Signal(dict)  # 合格遗物信息
     result_signal = Signal(dict)
     pause_signal = Signal(str, str)
@@ -148,16 +158,19 @@ class CleaningThread(QThread):
                 log_callback=self.log_signal.emit,
                 result_callback=self.result_signal.emit,
                 pause_callback=self.pause_signal.emit,
+                cancelled=self.isInterruptionRequested,
             )
 
+            failure = getattr(self.cleaner, 'write_error', None)
+            if isinstance(failure, str) and failure:
+                return
             # 清理完成后，发送所有合格遗物信息
             for relic_info in self.cleaner.qualified_relics:
                 self.qualified_relic_signal.emit(relic_info)
 
         except Exception as e:
             self.log_signal.emit(f"清理过程出错: {e}", "ERROR")
-        finally:
-            self.finished_signal.emit()
+            self.cleaner.stop_reason = "error"
 
 
 class PresetCard(CardWidget):
@@ -171,15 +184,14 @@ class PresetCard(CardWidget):
         super().__init__(parent)
         self.preset_data = preset_data
         self.is_general = is_general
-        self.inherited_affixes = set(inherited_affixes or [])
+        self.inherited_affixes = (set(inherited_affixes or []) - set(preset_data.get('affixes', []))
+                                  - set(preset_data.get('excluded_affixes', [])))
         self.score_enabled = score_enabled
         self.is_expanded = False
 
         self._init_ui()
 
     def _required_groups(self):
-        if self.score_enabled:
-            return []
         from core.relic_matcher import _required_groups
         groups, _, valid = _required_groups(self.preset_data)
         if not valid:
@@ -191,7 +203,7 @@ class PresetCard(CardWidget):
         ]
 
     def _graded_affix(self, affix):
-        if self.preset_data.get("type") == "deepnight_blacklist":
+        if not self.score_enabled or self.preset_data.get("type") == "deepnight_blacklist":
             return affix
         tier = self.preset_data.get("affix_tiers", {}).get(affix, "secondary")
         label = {"core": "重要", "secondary": "次要", "bonus": "锦上添花",
@@ -242,16 +254,19 @@ class PresetCard(CardWidget):
         info_layout.addWidget(name_label)
 
         # 词条数量
-        count_text = f"{len(self.preset_data['affixes'])} 条正面词条"
+        kind = "黑名单" if self.preset_data.get("type") == "deepnight_blacklist" else "正面"
+        count_text = f"{len(self.preset_data['affixes'])} 条{kind}词条"
         if self.score_enabled and self.preset_data.get("negative_tiers"):
             count_text += f" · {len(self.preset_data['negative_tiers'])} 条负面调整"
         self._count_label = QLabel(count_text)
         self._count_label.setStyleSheet("color: #888; font-size: 10pt;")
         self._theme_labels.append(self._count_label)
         info_layout.addWidget(self._count_label)
-        if groups:
-            summary = "必须：" + self._group_summary(groups)
-            self._requirements_label = QLabel(summary)
+        rules = ["必须：" + self._group_summary(groups)] if groups else []
+        if self.preset_data.get('blacklist_exceptions'):
+            rules.append("黑名单例外：" + "、".join(self.preset_data['blacklist_exceptions']))
+        if rules:
+            self._requirements_label = QLabel("\n".join(rules))
             self._requirements_label.setWordWrap(True)
             self._requirements_label.setTextFormat(Qt.PlainText)
             self._requirements_label.setStyleSheet("color: #b06a00; font-size: 9pt;")
@@ -351,12 +366,13 @@ class PresetCard(CardWidget):
                 self._affix_labels.append(label)
                 self._theme_labels.append(label)
                 self._affixes_layout.addWidget(label)
-            for affix in self.preset_data.get("excluded_affixes", []):
-                label = QLabel(f"• 【排除通用】{affix}")
-                label.setWordWrap(True)
-                self._affix_labels.append(label)
-                self._theme_labels.append(label)
-                self._affixes_layout.addWidget(label)
+
+        for affix in self.preset_data.get("excluded_affixes", []):
+            label = QLabel(f"• 【排除通用】{affix}")
+            label.setWordWrap(True)
+            self._affix_labels.append(label)
+            self._theme_labels.append(label)
+            self._affixes_layout.addWidget(label)
 
         self._apply_theme_colors()
 
@@ -440,7 +456,7 @@ def make_dedicated_card(page, mode, preset, score_enabled):
         preset, is_general=False,
         inherited_affixes=general.get('affixes', [])
         if general and general.get('is_active', True) else [],
-        score_enabled=score_enabled)
+        score_enabled=score_enabled and getattr(page.preset_manager, "screening_only", False) is not True)
     card.edit_clicked.connect(page._edit_dedicated_preset)
     card.delete_clicked.connect(page._delete_preset)
     card.toggle_clicked.connect(page._toggle_preset)
@@ -491,13 +507,14 @@ class RepoPage(QWidget):
         self.setObjectName("RepoPage")
 
         # 初始化组件
-        self.preset_manager = preset_manager if preset_manager else PresetManager()
+        self.preset_manager = preset_manager if preset_manager else PresetManager(scope="repo")
         self.ocr_engine = None  # 延迟加载，初始为 None
         self.relic_detector = None  # 延迟加载
         self.repo_cleaner = None  # 延迟加载
 
         # 清理线程
         self.cleaning_thread = None
+        self._awaiting_result = False
         self.pause_dialog = None
         self.resume_timer = QTimer(self)
         self.resume_timer.setInterval(1000)
@@ -544,6 +561,9 @@ class RepoPage(QWidget):
         title.setStyleSheet("font-size: 24pt; font-weight: bold;")
         layout.addWidget(title)
 
+        self.stop_retry_btn = PushButton("F11 停止键不可用，已禁止启动。释放 F11 后点此重新注册")
+        self.stop_retry_btn.hide()
+        layout.addWidget(self.stop_retry_btn)
         # 顶部工具栏（紧凑版）
         toolbar = self._create_toolbar()
         layout.addWidget(toolbar)
@@ -575,7 +595,7 @@ class RepoPage(QWidget):
         card.setFixedHeight(60)
         layout = QHBoxLayout(card)
         layout.setContentsMargins(12, 6, 12, 6)
-        layout.setSpacing(12)
+        layout.setSpacing(6)
 
         # 模式选择
         mode_label = QLabel("模式:")
@@ -583,11 +603,9 @@ class RepoPage(QWidget):
 
         self.mode_combo = ComboBox()
         self.mode_combo.addItems(["普通", "深夜"])
-        self.mode_combo.setFixedWidth(100)
+        self.mode_combo.setFixedWidth(88)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         layout.addWidget(self.mode_combo)
-
-        layout.addSpacing(10)
 
         # 清理模式
         clean_mode_label = QLabel("清理:")
@@ -595,11 +613,9 @@ class RepoPage(QWidget):
 
         self.clean_mode_combo = ComboBox()
         self.clean_mode_combo.addItems(["售出", "收藏"])
-        self.clean_mode_combo.setFixedWidth(100)
+        self.clean_mode_combo.setFixedWidth(88)
         self.clean_mode_combo.currentIndexChanged.connect(self._on_clean_mode_changed)
         layout.addWidget(self.clean_mode_combo)
-
-        layout.addSpacing(10)
 
         # 清理数量
         max_label = QLabel("数量:")
@@ -607,7 +623,7 @@ class RepoPage(QWidget):
 
         self.max_input = QLineEdit()
         self.max_input.setText("100")
-        self.max_input.setFixedWidth(100)
+        self.max_input.setFixedWidth(64)
         self.max_input.setFixedHeight(33)  # 匹配ComboBox高度
         # 设置验证器：只允许输入1-2000的整数
         validator = QIntValidator(1, 2000, self)
@@ -627,16 +643,12 @@ class RepoPage(QWidget):
         # 开始/停止按钮
         self.start_btn = PrimaryPushButton("初始化OCR...")
         self.start_btn.setFixedHeight(36)
-        self.start_btn.setFixedWidth(120)
         self.start_btn.setEnabled(False)
         self.start_btn.clicked.connect(self._start_or_resume)
         layout.addWidget(self.start_btn)
 
-
-
         self.stop_btn = PushButton("停止 (F11)")
         self.stop_btn.setFixedHeight(36)
-        self.stop_btn.setFixedWidth(80)
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self._stop_cleaning)
         layout.addWidget(self.stop_btn)
@@ -666,6 +678,9 @@ class RepoPage(QWidget):
         restore.clicked.connect(self._restore_default_presets)
         header.addWidget(restore)
         layout.addLayout(header)
+        notice = QLabel(SCREENING_NOTICE)
+        notice.setWordWrap(True)
+        layout.addWidget(notice)
 
         # 滚动区域
         scroll = QScrollArea()
@@ -682,20 +697,17 @@ class RepoPage(QWidget):
 
         return panel
 
+    @writes_data
     def _restore_default_presets(self):
+        source = self.preset_manager.default_label
         prompt = MessageBox('确认恢复默认预设',
-                            '这会将普通、深夜的通用和专用预设全部恢复为程序内置版本。'
-                            '确定继续吗？', self)
+                            f'这会将当前用途的普通、深夜预设恢复为{source}。确定继续吗？', self)
         if prompt.exec() != MessageBox.Accepted:
             return
-        try:
-            self.preset_manager.restore_bundled_defaults()
-        except Exception as exc:
-            MessageBox('恢复失败', str(exc), self).exec()
-            return
+        self.preset_manager.restore_bundled_defaults()
         self._refresh_presets()
         self.presets_modified.emit()
-        InfoBar.success('已恢复默认预设', '普通与深夜预设已恢复为程序内置版本', parent=self)
+        InfoBar.success('已恢复默认预设', f'普通与深夜预设已恢复为{source}', parent=self)
 
     def _create_right_panel(self) -> QWidget:
         """创建右侧面板"""
@@ -755,12 +767,12 @@ class RepoPage(QWidget):
         results_group = QGroupBox('最近筛选结果')
         results_layout = QVBoxLayout(results_group)
         self.result_filter = QComboBox()
-        self.result_filter.addItems(['全部', '保留', '备选', '淘汰', '无法确认'])
+        self.result_filter.addItems(['全部', '保留', '淘汰', '无法确认'])
         self.result_filter.currentTextChanged.connect(self._filter_results)
         results_layout.addWidget(self.result_filter)
         self.results_tree = QTreeWidget()
         self.result_items = {}
-        self.results_tree.setHeaderLabels(['遗物', '分数', '判定', '操作', '最佳预设'])
+        self.results_tree.setHeaderLabels(['遗物', '有效数', '判定', '操作', '最佳预设'])
         self.results_tree.setMinimumHeight(230)
         results_layout.addWidget(self.results_tree)
         layout.addWidget(results_group)
@@ -778,9 +790,9 @@ class RepoPage(QWidget):
         relics_layout.setSpacing(4)
 
         # 清空按钮
-        clear_btn = PushButton("清空记录")
-        clear_btn.clicked.connect(self._clear_relics_records)
-        relics_layout.addWidget(clear_btn)
+        self.clear_records_btn = PushButton("清空记录")
+        self.clear_records_btn.clicked.connect(self._clear_relics_records)
+        relics_layout.addWidget(self.clear_records_btn)
 
         # 滚动区域
         scroll = QScrollArea()
@@ -830,7 +842,7 @@ class RepoPage(QWidget):
                 item.widget().deleteLater()
 
         mode = "normal" if self.mode_combo.currentIndex() == 0 else "deepnight"
-        score_enabled = normalize_scoring(self._load_settings().get("scoring"))["enabled"]
+        score_enabled = show_grades(self, self._load_settings())
 
         self._displayed_score_enabled = score_enabled
 
@@ -870,6 +882,7 @@ class RepoPage(QWidget):
 
         self.preset_layout.addStretch()
 
+    @writes_data
     def _handle_preset_reorder(self, source_id: str, target_id: str):
         """处理预设拖放排序"""
         mode = "normal" if self.mode_combo.currentIndex() == 0 else "deepnight"
@@ -885,21 +898,18 @@ class RepoPage(QWidget):
         # 交换位置
         preset_ids[source_index], preset_ids[target_index] = preset_ids[target_index], preset_ids[source_index]
 
-        # 重建预设字典以保持新的顺序
-        new_presets = {}
-        for pid in preset_ids:
-            new_presets[pid] = presets[pid]
-
-        if mode == "normal":
-            self.preset_manager.normal_dedicated = new_presets
-        elif mode == "deepnight":
-            self.preset_manager.deepnight_whitelist_dedicated = new_presets
-
-        self.preset_manager.save_presets()
+        commit_dedicated(self.preset_manager, mode, {pid: presets[pid] for pid in preset_ids})
         self._refresh_presets()
+        self.presets_modified.emit()
+
+    def update_settings(self, settings):
+        self.settings = settings
+        if self.cleaning_thread is None:
+            self._set_task_active(False)
+        self.refresh_scoring_display(settings)
 
     def refresh_scoring_display(self, settings):
-        enabled = normalize_scoring(settings.get('scoring'))['enabled']
+        enabled = show_grades(self, settings)
         if getattr(self, '_presets_loaded', False) and enabled != self._displayed_score_enabled:
             self._refresh_presets()
 
@@ -939,6 +949,7 @@ class RepoPage(QWidget):
                                     self._save_general_preset(mode, affixes, tiers, negative, official))
         dialog.exec()
 
+    @writes_data
     def _save_general_preset(self, mode: str, affixes: list, tiers=None, negative=None, official=None):
         """保存通用预设"""
         self.preset_manager.update_general_preset(mode, affixes, tiers, negative, official)
@@ -959,10 +970,12 @@ class RepoPage(QWidget):
             MessageBox("错误", "专用预设数量已达上限（500个）", self).exec()
             return
 
-        character_dialog = PresetCharacterDialog(self)
-        if character_dialog.exec() != PresetCharacterDialog.Accepted:
-            return
-        character = character_dialog.selected_character()
+        character = None
+        if not self.preset_manager.screening_only:
+            character_dialog = PresetCharacterDialog(self)
+            if character_dialog.exec() != PresetCharacterDialog.Accepted:
+                return
+            character = character_dialog.selected_character()
 
         vocab = self.preset_manager.load_vocabulary(
             PRESET_TYPE_NORMAL_WHITELIST if mode == "normal" else PRESET_TYPE_DEEPNIGHT_WHITELIST,
@@ -973,7 +986,7 @@ class RepoPage(QWidget):
         dialog = PresetEditDialog(
                                   vocab, parent=self, mode=mode,
                                   new_character=character,
-                                  suggested_name=next_preset_title(character, dedicated_presets),
+                                  suggested_name=next_preset_title(character, dedicated_presets) if character else '',
                                   inherited_vocabulary=general.get("affixes", [])
                                   if general and general.get("is_active", True) else [],
                                   inherited_tiers=general.get("affix_tiers", {}) if general else {},
@@ -983,23 +996,24 @@ class RepoPage(QWidget):
                                   exception_vocabulary=self.preset_manager.load_vocabulary("deepnight_blacklist")
                                   if mode == "deepnight" else [])
         dialog.graded_saved.connect(lambda pid, name, affixes, tiers, negative, excluded, official:
-                                    self._save_new_preset(mode, name, affixes, tiers, negative, excluded, official))
+                                    self._save_new_preset(mode, name, affixes, tiers, negative, excluded, official,
+                                        **dialog.rule_options()))
         dialog.exec()
 
-    def _save_new_preset(self, mode: str, name: str, affixes: list, tiers=None, negative=None, excluded=None, official=None):
+    @writes_data
+    def _save_new_preset(self, mode: str, name: str, affixes: list, tiers=None, negative=None, excluded=None, official=None,
+                                *, required_affix_groups=None, blacklist_exceptions=None):
         """保存新预设"""
-        try:
-            preset_id = self.preset_manager.create_dedicated_preset(mode, name, affixes,
-                                                        blacklist_exceptions=[], required_affix_groups=[],
-                                                        affix_tiers=tiers, negative_tiers=negative,
-                                                        excluded_affixes=excluded,
-                                                        official_scores=official if mode == 'normal' else None)
-            add_one_preset_card(self, mode, preset_id,
-                                normalize_scoring(self._load_settings().get('scoring'))['enabled'])
-            self.preset_list_changed.emit(mode, preset_id, 'create')
-            InfoBar.success("创建成功", f"预设 '{name}' 已创建", parent=self)
-        except Exception as e:
-            MessageBox("错误", f"创建预设失败: {e}", self).exec()
+        preset_id = self.preset_manager.create_dedicated_preset(mode, name, affixes,
+                                                    blacklist_exceptions=blacklist_exceptions,
+                                                    required_affix_groups=required_affix_groups,
+                                                    affix_tiers=tiers, negative_tiers=negative,
+                                                    excluded_affixes=excluded,
+                                                    official_scores=official if mode == 'normal' else None)
+        add_one_preset_card(self, mode, preset_id,
+                            normalize_scoring(self._load_settings().get('scoring'))['enabled'])
+        self.preset_list_changed.emit(mode, preset_id, 'create')
+        InfoBar.success("创建成功", f"预设 '{name}' 已创建", parent=self)
 
     def _edit_dedicated_preset(self, preset_id: str):
         """编辑专用预设"""
@@ -1029,15 +1043,19 @@ class RepoPage(QWidget):
                                   exception_vocabulary=self.preset_manager.load_vocabulary("deepnight_blacklist")
                                   if mode == "deepnight" else [])
         dialog.graded_saved.connect(lambda pid, name, affixes, tiers, negative, excluded, official:
-                                    self._update_preset(mode, preset_id, name, affixes, tiers, negative, excluded, official))
+                                    self._update_preset(mode, preset_id, name, affixes, tiers, negative, excluded, official,
+                                        **dialog.rule_options()))
         dialog.exec()
 
-    def _update_preset(self, mode: str, preset_id: str, name: str, affixes: list, tiers=None, negative=None, excluded=None, official=None):
+    @writes_data
+    def _update_preset(self, mode: str, preset_id: str, name: str, affixes: list, tiers=None, negative=None, excluded=None, official=None,
+                                *, required_affix_groups=None, blacklist_exceptions=None):
         """更新预设"""
         try:
             self.preset_manager.update_dedicated_preset(
                 mode, preset_id, name, affixes,
-                blacklist_exceptions=[], required_affix_groups=[], affix_tiers=tiers,
+                blacklist_exceptions=blacklist_exceptions,
+                required_affix_groups=required_affix_groups, affix_tiers=tiers,
                 negative_tiers=negative, excluded_affixes=excluded,
                 official_scores=official if mode == 'normal' else None)
         except ValueError as e:
@@ -1048,6 +1066,7 @@ class RepoPage(QWidget):
         self.preset_updated.emit(mode, preset_id)
         InfoBar.success("保存成功", f"预设 '{name}' 已更新", parent=self)
 
+    @writes_data
     def _delete_preset(self, preset_id: str):
         """删除预设"""
         # 显示确认对话框
@@ -1061,19 +1080,17 @@ class RepoPage(QWidget):
         self.preset_list_changed.emit(mode, preset_id, 'delete')
         InfoBar.success("删除成功", "预设已删除", parent=self)
 
+    @writes_data
     def _toggle_preset(self, preset_id: str):
         mode = "normal" if self.mode_combo.currentIndex() == 0 else "deepnight"
         self.preset_manager.toggle_preset_active(mode, preset_id)
         self.preset_activation_changed.emit(mode)
 
+    @writes_data
     def _set_all_presets_active(self, active):
         mode = "normal" if self.mode_combo.currentIndex() == 0 else "deepnight"
-        presets = self.preset_manager.get_dedicated_presets(mode)
-        if not any(p.get('is_active', True) != active for p in presets.values()):
+        if not set_all_active(self.preset_manager, mode, active):
             return
-        for preset in presets.values():
-            preset['is_active'] = active
-        self.preset_manager.save_presets()
         from ui.pages.page_repo import sync_preset_activation
         sync_preset_activation(self, mode)
         self.preset_activation_changed.emit(mode)
@@ -1089,10 +1106,12 @@ class RepoPage(QWidget):
         dialog.preset_saved.connect(lambda pid, name, affixes: self._save_blacklist(affixes))
         dialog.exec()
 
+    @writes_data
     def _save_blacklist(self, affixes: list):
         """保存黑名单"""
         self.preset_manager.update_blacklist_preset(affixes)
         self._refresh_presets()
+        self.presets_modified.emit()
         InfoBar.success("保存成功", "黑名单已更新", parent=self)
 
     def _on_auto_detect_changed(self):
@@ -1124,62 +1143,60 @@ class RepoPage(QWidget):
         self._resume_from_game()
 
     def _start_cleaning(self):
-        """开始清理"""
-        if self.cleaning_thread and self.cleaning_thread.isRunning():
+        if not can_start(self):
+            return
+        if self.cleaning_thread is not None or self.repo_cleaner is None or self.ocr_engine is None:
+            return
+        shop = getattr(self.window(), 'shop_page', None)
+        if shop and shop.shop_thread is not None:
+            self._on_log("商店筛选仍在运行，请先停止购买。", "WARNING")
             return
         mode = "normal" if self.mode_combo.currentIndex() == 0 else "deepnight"
-        cleaning_mode = ("sell" if self.clean_mode_combo.currentIndex() == 0 else "favorite")
-        self.active_cleaning_mode = cleaning_mode
-
-        # 获取数量
-        auto_detect = self.auto_detect_checkbox.isChecked()
-        if auto_detect:
-            # 自动检测模式，设置为 0 表示自动检测
-            max_relics = 0
-        else:
-            # 手动输入模式
-            max_relics_text = self.max_input.text().strip()
-            max_relics = int(max_relics_text) if max_relics_text else 100
-
-        # 重新加载设置（确保使用最新的设置）
-        self.settings = self._load_settings()
-
-        # 更新 repo_cleaner 的设置
-        if self.repo_cleaner:
-            self.repo_cleaner.settings = self.settings
-
-        # 从设置获取参数
-        allow_favorited = self.settings.get("allow_operate_favorited", False)
-        require_double = self.settings.get("require_double_valid", True)
-
-        # 清空日志和遗物列表
-        self.logger.clear()
-        if self.log_manager:
-            self.log_manager.clear_all()  # 清空所有订阅者的日志
-            self.log_manager.log("开始清理...", "INFO")
-        else:
-            self.logger.log("开始清理...", "INFO")
-        self._clear_relics_records()
-        self.results_tree.clear()
-        self.result_items.clear()
-
-        # 重置手动停止标志
+        cleaning_mode = "sell" if self.clean_mode_combo.currentIndex() == 0 else "favorite"
+        max_relics = 0
+        if not self.auto_detect_checkbox.isChecked():
+            if not self.max_input.hasAcceptableInput():
+                self._on_log("请输入 1 到 2000 之间的清理数量。", "WARNING")
+                return
+            max_relics = int(self.max_input.text())
+        settings = task_settings(self)
+        if settings is None:
+            return
+        if (win32gui.GetForegroundWindow() != int(self.window().winId())
+                and not self.repo_cleaner.game_in_foreground()):
+            self._on_log("请从本工具或游戏启动仓库任务。", "WARNING")
+            return
+        self.settings = settings
+        self.repo_cleaner.settings = self.settings
         self.is_manual_stop = False
-
-        # 禁用按钮
-        self.start_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
-
-        # 创建并启动线程
+        self._awaiting_result = True
+        self.active_cleaning_mode = cleaning_mode
+        if self.log_manager:
+            self.log_manager.clear_all()
+        else:
+            self.logger.clear()
+        self._on_log("开始清理...", "INFO")
+        if normalize_scoring(self.settings.get('scoring'))['enabled']:
+            self._on_log(SCREENING_NOTICE, "WARNING")
+        self._set_task_active(True)
         self.cleaning_thread = CleaningThread(
-            self.repo_cleaner, mode, cleaning_mode, max_relics, allow_favorited, require_double
-        )
+            self.repo_cleaner, mode, cleaning_mode, max_relics,
+            self.settings.get("allow_operate_favorited", False),
+            self.settings.get("require_double_valid", True))
         self.cleaning_thread.log_signal.connect(self._on_log)
         self.cleaning_thread.pause_signal.connect(self._show_pause_prompt)
-        self.cleaning_thread.finished_signal.connect(self._on_cleaning_finished)
         self.cleaning_thread.qualified_relic_signal.connect(self._add_qualified_relic)
         self.cleaning_thread.result_signal.connect(self._on_result)
+        self.cleaning_thread.finished.connect(self._on_cleaning_finished)
+        self.cleaning_thread.finished.connect(self.cleaning_thread.deleteLater)
         self.cleaning_thread.start()
+
+    def _set_task_active(self, active):
+        self.clear_records_btn.setEnabled(not active)
+        for widget in (self.mode_combo, self.clean_mode_combo, self.max_input, self.auto_detect_checkbox):
+            widget.setEnabled(not active)
+        set_task_ready(self, not active and self.ocr_engine is not None and self.stop_retry_btn.isHidden())
+        self.stop_btn.setEnabled(active)
 
     def _on_log(self, message: str, level: str):
         """处理日志信号"""
@@ -1189,20 +1206,24 @@ class RepoPage(QWidget):
             self.logger.log(message, level)
 
     def _on_result(self, result: dict):
+        if self._awaiting_result:
+            self._awaiting_result = False
+            self._clear_record_widgets()
+            records = self.sold_relics if self.active_cleaning_mode == 'sell' else self.favorited_relics
+            records.clear()
+            self.results_tree.clear()
+            self.result_items.clear()
         old = self.result_items.pop(result['index'], None)
         if old is not None:
             position = self.results_tree.indexOfTopLevelItem(old)
             if position >= 0:
                 self.results_tree.takeTopLevelItem(position)
-        score = (str(result['score']) if result['score'] is not None
-                 else ('未启用评分' if not result['scoring_enabled'] else '无候选分数'))
-        item = QTreeWidgetItem([f"#{result['index']}", score,
+        count = str(result['effective_count']) if result['preset_name'] else '—'
+        item = QTreeWidgetItem([f"#{result['index']}", count,
                                 result['decision'], result['action'], result['preset_name'] or '无'])
         item.setData(0, Qt.UserRole, result['decision'])
         for affix in result['affix_scores']:
-            value = affix['points']
-            item.addChild(QTreeWidgetItem([affix['name'],
-                f'{value:+d}' if value is not None else '未启用评分', '', '', '']))
+            item.addChild(QTreeWidgetItem([affix['name']]))
         if result['reason']:
             item.addChild(QTreeWidgetItem(['原因：' + result['reason']]))
         self.results_tree.insertTopLevelItem(0, item)
@@ -1222,7 +1243,8 @@ class RepoPage(QWidget):
 
     def _stop_cleaning(self):
         """停止清理"""
-        if self.cleaning_thread:
+        if self.cleaning_thread is not None:
+            self.cleaning_thread.requestInterruption()
             self._dismiss_pause_prompt()
             self.start_btn.setEnabled(False)
             self.is_manual_stop = True
@@ -1235,19 +1257,29 @@ class RepoPage(QWidget):
     def _on_cleaning_finished(self):
         """清理完成"""
         self._dismiss_pause_prompt()
-        self.start_btn.setText("开始清理(F10)")
-        self.start_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
+        self.cleaning_thread = None
+        self.start_btn.setText("清理 (F10)")
+        self._set_task_active(False)
         self.cleaning_finished.emit()
         reason = self.repo_cleaner.stop_reason
+        failure = getattr(self.repo_cleaner, 'write_error', None)
+        if isinstance(failure, str) and failure:
+            write_failed(self, failure)
+            return
+        if getattr(self.window(), '_write_blocked', False):
+            self.start_btn.setEnabled(False)
+            return
         messages = {
             "manual": ("清理已手动停止", "WARNING"),
             "completed": ("清理已完成", "SUCCESS"),
             "error": ("清理异常停止，请检查日志", "ERROR"),
         }
-        self._on_log(*messages.get(reason, messages["error"]))
         self.is_manual_stop = False
 
+        if self._awaiting_result:
+            self._awaiting_result = False
+            self._on_log(*messages.get(reason, messages["error"]))
+            return
         # 更新统计
         stats = self.repo_cleaner.stats
         self._update_dashboard(stats)
@@ -1258,6 +1290,8 @@ class RepoPage(QWidget):
             self._save_sold_relics()
         elif cleaning_mode == "favorite":
             self._save_favorited_relics()
+        if not getattr(self.window(), '_write_blocked', False):
+            self._on_log(*messages.get(reason, messages["error"]))
 
     def _update_dashboard(self, stats: dict):
         """更新仪表盘"""
@@ -1266,16 +1300,27 @@ class RepoPage(QWidget):
             if key in stats:
                 value_label.setText(str(stats[key]))
 
+    @writes_data
     def _clear_relics_records(self):
-        """清空遗物列表"""
+        """只删除当前动作的仪表盘记录，不触及匹配历史、另一动作或游戏库存。"""
+        if self.cleaning_thread is not None:
+            return
+        selling = self.clean_mode_combo.currentIndex() == 0
+        records = self.sold_relics if selling else self.favorited_relics
+        label = '售出' if selling else '收藏'
+        if not records or MessageBox('清空记录', f'仅清空已{label}记录？不改变游戏库存。', self).exec() != MessageBox.Accepted:
+            return
+        if self.cleaning_thread is not None or selling != (self.clean_mode_combo.currentIndex() == 0):
+            return
+        write_json(SOLD_RELICS_FILE if selling else FAVORITED_RELICS_FILE, [])
+        records.clear()
+        self._clear_record_widgets()
+
+    def _clear_record_widgets(self):
         while self.relics_layout.count() > 1:  # 保留最后的stretch
             item = self.relics_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
-
-        # 同时清空内存中的遗物列表
-        self.sold_relics.clear()
-        self.favorited_relics.clear()
 
     def _add_qualified_relic(self, relic_info: dict):
         """添加合格遗物到仪表盘"""
@@ -1303,8 +1348,8 @@ class RepoPage(QWidget):
         # 插入到stretch之前
         self.relics_layout.insertWidget(self.relics_layout.count() - 1, card)
 
-        # 保存到对应的持久化列表
-        cleaning_mode = "sell" if self.clean_mode_combo.currentIndex() == 0 else "favorite"
+        # 写入任务启动时选定的历史记录。
+        cleaning_mode = self.active_cleaning_mode
         relic_record = {
             "timestamp": datetime.now().isoformat(),
             "index": relic_info["index"],
@@ -1317,23 +1362,7 @@ class RepoPage(QWidget):
             self.favorited_relics.append(relic_record)
 
     def _load_settings(self) -> dict:
-        """加载设置"""
-        settings_file = get_user_data_path("data/settings.json")
-        if not os.path.exists(settings_file):
-            return {
-
-                "allow_operate_favorited": False,
-                "require_double_valid": True
-            }
-
-        try:
-            with open(settings_file, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except:
-            return {
-                "allow_operate_favorited": False,
-                "require_double_valid": True
-            }
+        return page_settings(self, get_user_data_path('data/settings.json'))
 
     def _load_sold_relics(self) -> list:
         """从文件加载售出遗物"""
@@ -1357,23 +1386,13 @@ class RepoPage(QWidget):
                 return []
         return []
 
+    @writes_data
     def _save_sold_relics(self):
-        """保存售出遗物到文件"""
-        try:
-            os.makedirs(os.path.dirname(SOLD_RELICS_FILE), exist_ok=True)
-            with open(SOLD_RELICS_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.sold_relics, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            print(f"保存售出遗物失败: {e}")
+        write_json(SOLD_RELICS_FILE, self.sold_relics)
 
+    @writes_data
     def _save_favorited_relics(self):
-        """保存收藏遗物到文件"""
-        try:
-            os.makedirs(os.path.dirname(FAVORITED_RELICS_FILE), exist_ok=True)
-            with open(FAVORITED_RELICS_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.favorited_relics, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            print(f"保存收藏遗物失败: {e}")
+        write_json(FAVORITED_RELICS_FILE, self.favorited_relics)
 
     def _load_relics_ui(self):
         """加载遗物到UI"""
@@ -1419,7 +1438,7 @@ class RepoPage(QWidget):
     def _update_relics_display(self):
         """更新遗物显示（根据清理模式切换）"""
         # 清空现有遗物
-        self._clear_relics_records()
+        self._clear_record_widgets()
 
         # 更新标题
         cleaning_mode = "sell" if self.clean_mode_combo.currentIndex() == 0 else "favorite"
@@ -1448,10 +1467,11 @@ class RepoPage(QWidget):
         else:
             # 如果已经初始化，只更新引擎
             self.repo_cleaner.ocr_engine = engine
+            self.repo_cleaner.repository_filter.ocr_engine = engine
 
-        # 启用开始按钮
-        self.start_btn.setEnabled(True)
-        self.start_btn.setText("开始清理(F10)")
+        if self.cleaning_thread is None:
+            self._set_task_active(False)
+            self.start_btn.setText("清理 (F10)")
         # 输出成功日志
         if self.log_manager:
             self.log_manager.log("OCR 引擎异步加载完成", "SUCCESS")
@@ -1494,7 +1514,7 @@ class RepoPage(QWidget):
         layout.setSpacing(14)
         for message in (reason, instructions[stage],
                         "在游戏中按 F10 可立即继续。也可以切回程序，点击仓库清理页的「继续清理」，再切回游戏。程序会在 5 秒后开始检测。",
-                        "按 F11 或点击「结束本次清理」可停止。"):
+                        "15 秒内未继续会自动停止，不会确认售出。按 F11 可立即停止。"):
             label = BodyLabel(message, dialog)
             label.setWordWrap(True)
             layout.addWidget(label)
@@ -1526,6 +1546,8 @@ class RepoPage(QWidget):
         QApplication.beep()
 
     def _resume_from_game(self):
+        if not can_start(self):
+            return
         if not self.repo_cleaner.is_paused or self.pause_dialog is None:
             return
         if self.pause_dialog.isVisible() or not self.repo_cleaner.game_in_foreground():

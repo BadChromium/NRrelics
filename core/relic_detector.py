@@ -10,6 +10,7 @@ from typing import Tuple, Optional, Dict
 from core.utils import get_resource_path, log_debug
 
 
+_FIND_CURSOR = object()  # 显式传入 None 代表刚才没有找到，禁止另选边框。
 
 # 遗物状态常量
 RELIC_STATE_UNKNOWN = "Unknown"
@@ -109,14 +110,22 @@ class RelicDetector:
         rx, ry = max(0, rx), max(0, ry)
         rw, rh = min(w - rx, rw), min(h - ry, rh)
 
+        # 4K 只缩小用于找边框的网格，图标和文字仍由原始像素识别。
+        step = max(1, w // 1920)
+        rx, ry = rx // step * step, ry // step * step
+        rw, rh = rw // step * step, rh // step * step
         roi_img = image[ry:ry+rh, rx:rx+rw]
+        if step > 1:
+            roi_img = cv2.resize(roi_img, (rw // step, rh // step), interpolation=cv2.INTER_AREA)
+        scale = w / (1920 * step)
 
         # 转换到HSV空间，使用V通道（亮度）
         hsv = cv2.cvtColor(roi_img, cv2.COLOR_BGR2HSV)
         v_channel = hsv[:, :, 2]
 
         # 高斯模糊去噪
-        blurred = cv2.GaussianBlur(v_channel, (5, 5), 0)
+        kernel = 3 if scale < 0.8 else 5
+        blurred = cv2.GaussianBlur(v_channel, (kernel, kernel), 0)
 
         # Canny边缘检测
         edges = cv2.Canny(blurred, self.canny_threshold1, self.canny_threshold2)
@@ -128,14 +137,16 @@ class RelicDetector:
         # 坐标以 1920x1080 客户区为基准，与仓库导航一致。
         best_cursor = None
         best_score = (-1, -1, -1)
-        unit_x, unit_y = w / 1920, h / 1080
+        unit_x, unit_y = scale, h / (1080 * step)
 
         for cnt in contours:
             area = cv2.contourArea(cnt)
             x, y, cw, ch = cv2.boundingRect(cnt)
             asp = float(cw) / ch if ch > 0 else 0
 
-            if area < self.min_cursor_area or area > self.max_cursor_area:
+            if not (83 * unit_x <= cw <= 108 * unit_x and 83 * unit_y <= ch <= 108 * unit_y):
+                continue
+            if not self.min_cursor_area <= area / (unit_x * unit_y) <= self.max_cursor_area:
                 continue
 
             peri = cv2.arcLength(cnt, True)
@@ -153,20 +164,19 @@ class RelicDetector:
             if not (self.shape_aspect_ratio_min <= asp <= self.shape_aspect_ratio_max):
                 continue
 
-            abs_x, abs_y = x + rx, y + ry
-            column = round((abs_x / unit_x - 928) / 110)
-            row = round((abs_y / unit_y - 209) / 106)
-            if not (0 <= column < 8 and 0 <= row < 5):
-                continue
-            if (abs(abs_x / unit_x - (928 + 110 * column)) > 22
-                    or abs(abs_y / unit_y - (209 + 106 * row)) > 22):
+            # 采样只用于检测。输出原生像素坐标，让光标、保护图标和 OCR 共用同一帧。
+            cx = (x + cw / 2 + rx / step) / unit_x
+            cy = (y + ch / 2 + ry / step) / unit_y
+            column, row = round((cx - 974) / 110), round((cy - 256) / 106)
+            if not (0 <= column < 8 and 0 <= row < 5 and
+                    abs(cx - (974 + 110 * column)) <= 10 and abs(cy - (256 + 106 * row)) <= 10):
                 continue
 
             score = (row, column, area)
 
             if score > best_score:
                 best_score = score
-                best_cursor = (abs_x, abs_y, cw, ch)
+                best_cursor = (x * step + rx, y * step + ry, cw * step, ch * step)
 
         if best_cursor:
             return best_cursor, best_cursor[2]
@@ -175,7 +185,7 @@ class RelicDetector:
 
     def detect_state(self, image: np.ndarray, resolution_scale: float = 1.0,
                      scale_x: float = 1.0, scale_y: float = 1.0,
-                     cursor_box: Optional[Tuple] = None) -> str:
+                     cursor_box=_FIND_CURSOR) -> str:
         """
         检测遗物状态
 
@@ -191,11 +201,13 @@ class RelicDetector:
         try:
             if image is None or image.size == 0:
                 return RELIC_STATE_UNKNOWN
+            if cursor_box is _FIND_CURSOR:
+                cursor_box, _ = self.detect_cursor(image, scale_x, scale_y)
             if cursor_box is None:
-                cursor_box, cursor_width = self.detect_cursor(image, scale_x, scale_y)
-            else:
-                cursor_width = cursor_box[2]
-            if cursor_box is None or not cursor_width:
+                return RELIC_STATE_UNKNOWN
+            x, y, cursor_width, height = cursor_box
+            if (min(x, y) < 0 or min(cursor_width, height) <= 4 or
+                    x + cursor_width > image.shape[1] or y + height > image.shape[0]):
                 return RELIC_STATE_UNKNOWN
             has_price = self._has_sale_price(image)
             if has_price is None:

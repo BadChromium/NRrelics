@@ -14,7 +14,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
 from core.official_relics import load_official_relics
 from core.relic_inventory import RelicInventory
 from core.loadout_optimizer import load_catalog, optimize
-from core.relic_scoring import POSITIVE_TIERS, normalize_affix_tiers
+from core.relic_scoring import POSITIVE_TIERS, normalize_affix_tiers, normalize_scoring
+from ui.task_guard import writes_data
 from core.utils import get_user_data_path, get_resource_path
 from ui.dialogs.optimizer_constraint_dialog import ConstraintGroupDialog, describe_requirement, add_rule_help, show_constraint_details
 from qfluentwidgets import CardWidget, PushButton, PrimaryPushButton, isDarkTheme
@@ -423,6 +424,7 @@ class RelicPage(QWidget):
         hero_row.addWidget(self.show_other_builds)
         hero_row.addStretch()
         select.addLayout(hero_row)
+        self.grade_buttons=[]
         for caption,combo in (('普通流派',self.normal),('深夜流派',self.deep)):
             row=QHBoxLayout()
             row.setSpacing(8)
@@ -430,6 +432,13 @@ class RelicPage(QWidget):
             label.setFixedWidth(72)
             row.addWidget(label)
             row.addWidget(combo,1)
+            mode='normal' if combo is self.normal else 'deepnight'
+            edit=PushButton('编辑评分',optimizer_panel)
+            edit.setToolTip('只修改当前配装流派，不改变商店和仓库的筛选规则')
+            edit.clicked.connect(lambda checked=False,m=mode:self._edit_scoring_preset(m))
+            edit.setVisible(getattr(self.presets,'scope',None)=='loadout')
+            self.grade_buttons.append(edit)
+            row.addWidget(edit)
             select.addLayout(row)
         optimizer_layout.addLayout(select)
         self.hero.currentIndexChanged.connect(self._refresh_preset_choices)
@@ -641,6 +650,44 @@ class RelicPage(QWidget):
                                 QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
         self.inventory.delete_owned([self.items[row]['id'] for row in rows])
         self.refresh()
+
+    def refresh_scoring_presets(self):
+        for button in self.grade_buttons:
+            button.setVisible(self.presets.scope=='loadout')
+        self._preset_choices_signature=None
+        self._refresh_preset_choices()
+
+    @writes_data
+    def _edit_scoring_preset(self,mode):
+        from ui.dialogs.preset_edit_dialog import PresetEditDialog
+        if self.worker is not None or self.presets.scope!='loadout':return
+        pid=(self.normal if mode=='normal' else self.deep).currentData()
+        if not pid or pid=='none':
+            QMessageBox.information(self,'选择预设','请先选择通用预设或具体流派。')
+            return
+        general=self.presets.get_general_preset(mode) or {}
+        preset=general if pid=='general' else self.presets.get_dedicated_presets(mode)[pid]
+        inherited={} if pid=='general' else general
+        path=Path(get_user_data_path('data/settings.json'))
+        settings=json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+        dialog=PresetEditDialog(
+            _vocabulary(mode),preset,is_general=pid=='general',parent=self,mode=mode,loadout_only=True,
+            inherited_vocabulary=inherited.get('affixes',[]),inherited_tiers=inherited.get('affix_tiers',{}),
+            inherited_negative_tiers=inherited.get('negative_tiers',{}),
+            default_negative_tiers=normalize_scoring(settings.get('scoring'))['negative_tiers'],
+            exception_vocabulary=_vocabulary(mode,negative=True) if mode=='deepnight' else [])
+        try:
+            if dialog.exec()!=QDialog.Accepted:return
+            scores=dict(affixes=dialog.get_selected_affixes(),affix_tiers=dialog.get_affix_tiers(),
+                        negative_tiers=dialog.local_negative,official_scores=dialog.official_scores)
+            if pid=='general':
+                self.presets.update_general_preset(mode,**scores)
+            else:
+                self.presets.update_dedicated_preset(mode,pid,name=dialog.name_input.text().strip(),
+                    excluded_affixes=sorted(dialog.excluded),**scores)
+            self.refresh_scoring_presets()
+        finally:
+            dialog.deleteLater()
 
     def _refresh_preset_choices(self,*_):
         hero=self.hero.currentData()

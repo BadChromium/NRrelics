@@ -21,24 +21,10 @@ def _normalize(text):
     return re.sub(r'[\s，,。、“”"：:；;]', '', unicodedata.normalize('NFKC', text))
 
 
-def read_save_inventory(path):
-    path = Path(path).resolve()
-    before = path.stat()
-    with path.open('rb') as stream:
-        raw = stream.read(ReadOnlySaveReader.MAX_SAVE_BYTES + 1)
-    after = path.stat()
-    if len(raw) > ReadOnlySaveReader.MAX_SAVE_BYTES:
-        raise SaveReadError('存档过大')
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-        raise SaveReadError('游戏正在保存，请稍后重试')
-    root = Path(get_resource_path('data/relic_validation'))
-    rules = RuleData.load(root, validation=False)
-    reader = ReadOnlySaveReader(rules)
-    payloads = reader._read_bnd4_entries(raw)
+def _affix_sources(root):
+    """Use identical ID → text → vocabulary precedence for inventory and screen checks."""
     with (root/'AttachEffectParam.csv').open(encoding='utf-8-sig', newline='') as stream:
         params = {int(r['ID']): r for r in csv.DictReader(stream)}
-    with (root/'EquipParamAntique.csv').open(encoding='utf-8-sig', newline='') as stream:
-        types = {int(r['ID']): r for r in csv.DictReader(stream)}
     catalog = json.loads(Path(get_resource_path('data/affix_catalog.json')).read_text(encoding='utf-8'))
     names = {int(e['id']): e['name'] for e in catalog['effects']}
     game_names = {}
@@ -53,6 +39,56 @@ def read_save_inventory(path):
             for name in Path(get_resource_path('data/'+filename)).read_text(encoding='utf-8-sig').splitlines():
                 if name.strip(): index[_normalize(name)] = name.strip()
         pools[pool] = index
+
+    def labels(eid):
+        text_id = int(params.get(eid, {}).get('attachTextId', -1))
+        return names.get(eid, ''), game_names.get(text_id, ''), game_names.get(eid, '')
+
+    return labels, pools
+
+
+def deepnight_curse_layout():
+    """只读随包参数表，不打开存档。只用于拒绝不完整画面，不补写未识别的词条。"""
+    from core.relic_validation import ReadOnlySaveValidator
+
+    root = Path(get_resource_path('data/relic_validation'))
+    labels, pools = _affix_sources(root)
+    index = pools['deepnight']
+    rules = RuleData.load(root)
+    validator = ReadOnlySaveValidator(rules)
+    if not all(rules.pools.get(pool) for pool in validator.DEEP_POOLS):
+        raise ValueError('深夜词条参数不完整，无法复核负面词条')
+    layout = {}
+    for eid, groups in rules.effect_pools.items():
+        if groups.isdisjoint(validator.DEEP_POOLS):
+            continue
+        name = next((index[_normalize(n)] for n in labels(eid) if n and _normalize(n) in index), None)
+        if name:
+            required = validator._effect_needs_curse(eid)
+            if layout.setdefault(name, required) != required:
+                layout[name] = None  # 同名词条规则冲突，不能据此允许操作。
+    if not layout:
+        raise ValueError('深夜词条表不可用，无法复核负面词条')
+    return layout
+
+
+def read_save_inventory(path):
+    path = Path(path).resolve()
+    before = path.stat()
+    with path.open('rb') as stream:
+        raw = stream.read(ReadOnlySaveReader.MAX_SAVE_BYTES + 1)
+    after = path.stat()
+    if len(raw) > ReadOnlySaveReader.MAX_SAVE_BYTES:
+        raise SaveReadError('存档过大')
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise SaveReadError('游戏正在保存，请稍后重试')
+    root = Path(get_resource_path('data/relic_validation'))
+    rules = RuleData.load(root, validation=False)
+    reader = ReadOnlySaveReader(rules)
+    payloads = reader._read_bnd4_entries(raw)
+    with (root/'EquipParamAntique.csv').open(encoding='utf-8-sig', newline='') as stream:
+        types = {int(r['ID']): r for r in csv.DictReader(stream)}
+    labels, pools = _affix_sources(root)
     officials = load_official_relics()
     official_names = {_normalize(a): a for o in officials for a in o['affixes']}
     unique_ids = reader._unique_ids()
@@ -78,7 +114,7 @@ def read_save_inventory(path):
             for i, eid in enumerate(record.effects):
                 if eid in reader.EMPTY_EFFECTS: continue
                 index = pools['negative' if i>=3 else mode]
-                candidates = (names.get(eid,''), game_names.get(int(params.get(eid,{}).get('attachTextId',-1)),''), game_names.get(eid,''))
+                candidates = labels(eid)
                 name = next((index[_normalize(n)] for n in candidates if n and _normalize(n) in index), None)
                 # 普通官方遗物也可以包含仅在深夜库中提供的词条。
                 if name is None and i < 3 and record.relic_id in unique_ids:
